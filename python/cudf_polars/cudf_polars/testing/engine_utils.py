@@ -6,7 +6,8 @@
 from __future__ import annotations
 
 import importlib.util
-from dataclasses import dataclass
+import weakref
+from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 if TYPE_CHECKING:
@@ -173,30 +174,70 @@ def merge_streaming_options(
 
 EngineT = TypeVar("EngineT", bound="StreamingEngine")
 
+# The generation and the cluster and context options of each engine's last
+# reset by :func:`configure_streaming_engine`.
+_RESET_OPTIONS: weakref.WeakKeyDictionary[
+    StreamingEngine, tuple[object, dict[str, Any]]
+] = weakref.WeakKeyDictionary()
+
 
 def configure_streaming_engine[EngineT: "StreamingEngine"](
     engine: EngineT, options: StreamingOptions
 ) -> EngineT:
     """
-    Configure an engine with a set of options.
+    Return an engine that runs queries on ``engine``'s ranks with ``options``.
+
+    ``engine`` is reset when a cluster or context option (see
+    :data:`~cudf_polars.engine.core.OPTION_LIFETIMES`) differs from its last
+    reset by this function, or when ``options`` enables statistics, so that
+    each caller starts with empty statistics. The other options are applied with
+    :meth:`~cudf_polars.engine.core.StreamingEngine.with_options`, so engines
+    returned by earlier calls stay usable until the next reset.
 
     Parameters
     ----------
     engine
-        Streaming engine to configure. The caller owns its lifecycle.
+        Streaming engine whose ranks to use. The caller owns its lifecycle.
     options
-        Configuration options to apply to the engine.
+        Configuration options for the returned engine.
 
     Returns
     -------
-    ``engine``, reset to the requested options.
+    A view of ``engine`` configured with ``options``.
     """
-    engine._reset(
-        rapidsmpf_options=options.to_rapidsmpf_options(),
-        executor_options=options.to_executor_options(),
-        engine_options=options.to_engine_options(),
+    from cudf_polars.engine.core import OPTION_LIFETIMES
+
+    categories = {f.name: f.metadata.get("category") for f in fields(options)}
+    lifetime_options = {
+        name: value
+        for name, value in options.to_dict().items()
+        if name in OPTION_LIFETIMES or categories[name] == "rapidsmpf"
+    }
+    executor_options = options.to_executor_options()
+    engine_options = options.to_engine_options()
+    if (
+        _RESET_OPTIONS.get(engine) != (engine._generation, lifetime_options)
+        or options.statistics is True
+        or options.kvikio_statistics is True
+    ):
+        engine._reset(
+            rapidsmpf_options=options.to_rapidsmpf_options(),
+            executor_options={
+                k: v for k, v in executor_options.items() if k in OPTION_LIFETIMES
+            },
+            engine_options={
+                k: v for k, v in engine_options.items() if k in OPTION_LIFETIMES
+            },
+        )
+        _RESET_OPTIONS[engine] = (engine._generation, lifetime_options)
+    return engine.with_options(
+        executor_options={
+            k: v for k, v in executor_options.items() if k not in OPTION_LIFETIMES
+        },
+        engine_options={
+            k: v for k, v in engine_options.items() if k not in OPTION_LIFETIMES
+        },
     )
-    return engine
 
 
 def get_blocksize_mode(obj: pl.GPUEngine) -> Literal["medium", "small"]:

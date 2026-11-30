@@ -275,16 +275,17 @@ def test_spmd_execute_self_join_raises(spmd_engine):
 def test_spmd_execute_reset_invalidates_result(spmd_engine):
     """_reset() frees a live result's partition before teardown; reuse raises."""
     lf = _source_lf()
-    result = spmd_engine.execute(lf)
-    spmd_engine._reset()
+    engine = spmd_engine._owner
+    result = engine.execute(lf)
+    engine._reset()
     with pytest.RaisesGroup(
         pytest.RaisesExc(RuntimeError, match="store no longer exists"),
         allow_unwrapped=True,
         flatten_subgroups=True,
     ):
-        result.lazy().collect(engine=spmd_engine)
+        result.lazy().collect(engine=engine)
     # The engine is still usable after reset.
-    again = spmd_engine.execute(lf).lazy().collect(engine=spmd_engine)
+    again = engine.execute(lf).lazy().collect(engine=engine)
     assert_frame_equal(again, lf.collect())
 
 
@@ -372,7 +373,7 @@ def test_dask_execute_reset_drops_partitions(dask_engine):
     client = dask_engine._dask_ctx.client
     assert sum(client.run(_stored_count, query_id).values()) == dask_engine._nranks
 
-    dask_engine._reset()
+    dask_engine._owner._reset()
 
     assert sum(client.run(_stored_count, query_id).values()) == 0
 

@@ -6,13 +6,14 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 import json
 import os
 import socket
 import threading
 import uuid
 import weakref
-from typing import TYPE_CHECKING, Any, ClassVar, Self, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, TypeVar, cast
 
 import cuda.core
 import kvikio
@@ -392,6 +393,10 @@ class StreamingEngine(pl.GPUEngine):
                     "Multiple ranks share the same GPU (UUID collision detected). "
                     f"UUIDs: {uuids}. Set allow_gpu_sharing=True to allow this."
                 )
+        # Identifies the execution generation that ``config`` refers to. A
+        # reset re-runs this initializer and shutdown clears it, which
+        # invalidates every view from :meth:`with_options`.
+        self._generation: object | None = object()
         with StreamingEngine._active_engines_lock:
             StreamingEngine._active_engines.add(self)
 
@@ -491,6 +496,100 @@ class StreamingEngine(pl.GPUEngine):
         """
         return Statistics.merge(self.gather_statistics(clear=clear))
 
+    def with_options(
+        self,
+        *,
+        executor_options: dict[str, Any] | None = None,
+        engine_options: dict[str, Any] | None = None,
+    ) -> Self:
+        """
+        Return an engine that runs queries with different query options.
+
+        The returned engine shares this engine's ranks and RapidsMPF contexts,
+        so creating it is cheap and does not communicate with the ranks. It
+        uses this engine's options, updated with ``executor_options`` and
+        ``engine_options``. Neither engine is modified.
+
+        Only options that are read when a query runs may be given, for example
+        ``max_rows_per_partition``, ``fallback_mode``, ``raise_on_fail``, or
+        ``parquet_options``. Options that configure the ranks or their
+        RapidsMPF contexts, such as ``num_py_executors``, ``kvikio_statistics``,
+        or ``hardware_binding``, need a new engine. ``quent_context`` may only
+        change its ``query`` metadata.
+
+        The returned engine is valid until the engine that created the ranks
+        is shut down. Its own :meth:`shutdown` does nothing.
+
+        Parameters
+        ----------
+        executor_options
+            Executor options to update (e.g. ``max_rows_per_partition``).
+        engine_options
+            Engine options to update (e.g. ``raise_on_fail``).
+
+        Returns
+        -------
+        A new engine of the same type as this one.
+
+        Raises
+        ------
+        RuntimeError
+            If this engine has been shut down.
+        TypeError
+            If ``executor_options`` or ``engine_options`` contains a reserved key.
+        ValueError
+            If an option cannot change without a new engine.
+
+        Examples
+        --------
+        >>> with SPMDEngine() as engine:  # doctest: +SKIP
+        ...     small = engine.with_options(
+        ...         executor_options={"max_rows_per_partition": 10}
+        ...     )
+        ...     result = lf.collect(engine=small)
+        """
+        self._check_open()
+        executor_options = executor_options or {}
+        engine_options = engine_options or {}
+        check_reserved_keys(executor_options, engine_options)
+        current_executor_options = self.config["executor_options"]
+        check_query_options(
+            executor_options,
+            engine_options,
+            current_quent_context=current_executor_options.get("quent_context"),
+        )
+        owner = self._owner_engine()
+        view = object.__new__(_view_class(type(owner)))
+        view.__dict__.update(
+            monitoring=self.monitoring,
+            device=self.device,
+            memory_resource=self.memory_resource,
+            config={
+                **self.config,
+                **engine_options,
+                "executor_options": {**current_executor_options, **executor_options},
+            },
+            _owner=owner,
+            _generation=owner._generation,
+        )
+        return cast("Self", view)
+
+    def _owner_engine(self) -> StreamingEngine:
+        """Return the engine that owns this engine's ranks and contexts."""
+        return self
+
+    def _check_open(self) -> None:
+        """
+        Raise if this engine can no longer run queries.
+
+        Raises
+        ------
+        RuntimeError
+            If this engine has been shut down.
+        """
+        if self._generation is None:
+            raise RuntimeError(f"This {type(self).__name__} has been shut down")
+
     def _reset(
         self,
         *,
@@ -568,6 +667,7 @@ class StreamingEngine(pl.GPUEngine):
             self._exit_stack.close()
         finally:
             self._exit_stack = None
+            self._generation = None
             self.device = None
             self.memory_resource = None
             self.config = {}
@@ -787,6 +887,172 @@ def check_reserved_keys(
         raise TypeError(f"executor_options may not contain reserved keys: {bad}")
     if bad := _RESERVED_ENGINE_KEYS & engine_options.keys():
         raise TypeError(f"engine_options may not contain reserved keys: {bad}")
+
+
+# The lifetime each executor or engine option belongs to, for options that
+# cannot change between queries on the same engine. Every other option is a
+# query option, read from ``engine.config`` when a query is translated.
+# RapidsMPF ``Options`` all belong to the context.
+#
+# - "cluster": read when the ranks are created (their thread pools, memory
+#   resources, hardware binding, and the process-global KvikIO settings).
+# - "context": read when each rank's RapidsMPF ``Context`` is created.
+OPTION_LIFETIMES: dict[str, Literal["cluster", "context"]] = {
+    "num_py_executors": "cluster",
+    "kvikio_nthreads": "cluster",
+    "kvikio_remote_io_backend": "cluster",
+    "kvikio_task_size": "cluster",
+    "kvikio_bounce_buffer_bytes": "cluster",
+    "kvikio_reactor_count": "cluster",
+    "kvikio_request_ceiling": "cluster",
+    "hardware_binding": "cluster",
+    "memory_resource_config": "cluster",
+    "allow_gpu_sharing": "cluster",
+    "device": "cluster",
+    "kvikio_statistics": "context",
+    "quent_context": "context",
+}
+
+# The "cluster" options that a backend's resources are created with, by the
+# argument that carries them. ``allow_gpu_sharing`` and ``device`` are
+# checked by each engine instead.
+RESOURCE_EXECUTOR_OPTIONS: frozenset[str] = frozenset(
+    {
+        "num_py_executors",
+        "kvikio_nthreads",
+        "kvikio_remote_io_backend",
+        "kvikio_task_size",
+        "kvikio_bounce_buffer_bytes",
+        "kvikio_reactor_count",
+        "kvikio_request_ceiling",
+    }
+)
+RESOURCE_ENGINE_OPTIONS: frozenset[str] = frozenset(
+    {"hardware_binding", "memory_resource_config"}
+)
+
+
+def check_resource_options(
+    resource_options: dict[str, Any],
+    executor_options: dict[str, Any],
+    engine_options: dict[str, Any],
+) -> None:
+    """
+    Raise if an engine's options disagree with the resources it runs on.
+
+    Parameters
+    ----------
+    resource_options
+        The resources' effective value for every key in
+        :data:`RESOURCE_EXECUTOR_OPTIONS` and :data:`RESOURCE_ENGINE_OPTIONS`.
+    executor_options
+        The engine's executor options.
+    engine_options
+        The engine's engine options.
+
+    Raises
+    ------
+    ValueError
+        If an option set for the engine differs from the resources' value.
+    """
+    given = {
+        **{k: v for k, v in executor_options.items() if k in RESOURCE_EXECUTOR_OPTIONS},
+        **{k: v for k, v in engine_options.items() if k in RESOURCE_ENGINE_OPTIONS},
+    }
+    if bad := sorted(k for k, v in given.items() if v != resource_options[k]):
+        raise ValueError(
+            f"Options {bad} differ from the values the resources were created "
+            "with. Create new resources instead."
+        )
+
+
+def check_query_options(
+    executor_options: dict[str, Any],
+    engine_options: dict[str, Any],
+    *,
+    current_quent_context: QuentConfig | None,
+) -> None:
+    """
+    Raise if the options cannot change between queries on the same engine.
+
+    Parameters
+    ----------
+    executor_options
+        Executor options to validate.
+    engine_options
+        Engine options to validate.
+    current_quent_context
+        The engine's Quent configuration. A ``quent_context`` that differs
+        from it only in its ``query`` metadata is a query option.
+
+    Raises
+    ------
+    ValueError
+        If an option belongs to the ranks or their RapidsMPF contexts.
+    """
+    bad = sorted(
+        key
+        for key in executor_options.keys() | engine_options.keys()
+        if key in OPTION_LIFETIMES
+    )
+    if "quent_context" in bad:
+        new_quent_context = executor_options["quent_context"]
+        if (new_quent_context is None and current_quent_context is None) or (
+            new_quent_context is not None
+            and current_quent_context is not None
+            and dataclasses.replace(
+                new_quent_context, query=current_quent_context.query
+            )
+            == current_quent_context
+        ):
+            bad.remove("quent_context")
+    if bad:
+        details = ", ".join(f"{key!r} ({OPTION_LIFETIMES[key]})" for key in bad)
+        raise ValueError(
+            f"Options {details} cannot change between queries on the same "
+            "engine. Construct a new engine instead."
+        )
+
+
+class _ConfigView:
+    """
+    Mixin for the engines returned by :meth:`StreamingEngine.with_options`.
+
+    A view sets only the Polars-layer attributes (``config`` and friends). Every
+    other attribute is read from the engine that owns the ranks, so the view
+    always sees that engine's current state.
+    """
+
+    _owner: StreamingEngine
+    _generation: object
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            owner = self.__dict__["_owner"]
+        except KeyError:
+            raise AttributeError(name) from None
+        return getattr(owner, name)
+
+    def _owner_engine(self) -> StreamingEngine:
+        return self._owner
+
+    def _check_open(self) -> None:
+        if self._generation is not self._owner._generation:
+            raise RuntimeError(
+                f"The {type(self._owner).__name__} that this engine was created "
+                "from has been shut down or reset"
+            )
+
+    def _reset(self, **_: Any) -> None:
+        raise TypeError("Reset the engine that created this one instead")
+
+    def shutdown(self) -> None:
+        """Do nothing. The engine that owns the ranks shuts them down."""
+
+
+@functools.cache
+def _view_class[EngineT: StreamingEngine](cls: type[EngineT]) -> type[EngineT]:
+    return type(cls.__name__, (_ConfigView, cls), {"__module__": cls.__module__})
 
 
 def all_gather_host_data(

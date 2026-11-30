@@ -180,7 +180,7 @@ def _unconfigured_engine(
 def spmd_engine(
     _unconfigured_engine: tuple[SPMDEngine, StreamingOptions],
 ) -> SPMDEngine:
-    """Return the shared configured :class:`SPMDEngine`."""
+    """Return a view of the shared :class:`SPMDEngine` with the baseline options."""
     engine, options = _unconfigured_engine
     return configure_streaming_engine(engine, options)
 
@@ -199,8 +199,8 @@ def spmd_engine_factory(
 
     Returns
     -------
-    Factory function that returns the shared :class:`SPMDEngine` when
-    provided with :class:`StreamingOptions`.
+    Factory function that returns a view of the shared :class:`SPMDEngine`
+    configured with the given :class:`StreamingOptions`.
 
     Notes
     -----
@@ -222,7 +222,7 @@ def spmd_engine_factory(
 def ray_engine(
     _unconfigured_engine: tuple[RayEngine, StreamingOptions],
 ) -> RayEngine:
-    """Return the shared configured :class:`RayEngine`."""
+    """Return a view of the shared :class:`RayEngine` with the baseline options."""
     engine, options = _unconfigured_engine
     return configure_streaming_engine(engine, options)
 
@@ -231,7 +231,7 @@ def ray_engine(
 def dask_engine(
     _unconfigured_engine: tuple[DaskEngine, StreamingOptions],
 ) -> DaskEngine:
-    """Return the shared configured :class:`DaskEngine`."""
+    """Return a view of the shared :class:`DaskEngine` with the baseline options."""
     engine, options = _unconfigured_engine
     return configure_streaming_engine(engine, options)
 
@@ -250,8 +250,8 @@ def streaming_engine_factory(
 
     Returns
     -------
-    Factory function that returns the shared :class:`StreamingEngine` when
-    provided with :class:`StreamingOptions`.
+    Factory function that returns a view of the shared :class:`StreamingEngine`
+    configured with the given :class:`StreamingOptions`.
     """
     engine, base = _unconfigured_engine
 
@@ -269,7 +269,7 @@ def streaming_engine(
     _unconfigured_engine: tuple[StreamingEngine, StreamingOptions],
 ) -> StreamingEngine:
     """
-    Return the shared configured :class:`StreamingEngine`.
+    Return a view of the shared :class:`StreamingEngine` with the baseline options.
 
     Inherits the parametrization of ``_unconfigured_engine``, so
     tests using this fixture run once per ``(backend, blocksize_mode)``

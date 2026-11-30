@@ -220,6 +220,9 @@ class Translator:
 
     def __init__(self, visitor: NodeTraverser, engine: GPUEngine):
         self.visitor = visitor
+        # A StreamingEngine's config refers to rank state that shutdown releases.
+        if (check_open := getattr(engine, "_check_open", None)) is not None:
+            check_open()
         self.config_options = config.ConfigOptions.from_polars_engine(engine)
         self.errors: list[Exception] = []
         self._cache_nodes: dict[int, ir.Cache] = {}

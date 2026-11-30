@@ -119,15 +119,16 @@ def test_io_summary_is_independent_of_rapidsmpf_statistics(
     # a zeroed summary meaning "this rank did no I/O".
     assert engine.gather_io_summary() == {}
 
-    # The factory resets the one shared engine, so this exercises the monitor
-    # being created on an engine that was running without one.
+    # Changing kvikio_statistics resets the shared engine's contexts, so this
+    # exercises the monitor being created on ranks that were running without one.
     reset = streaming_engine_factory(
         StreamingOptions(
             statistics=False, kvikio_statistics=True, max_rows_per_partition=10
         )
     )
-    assert reset is engine
-    scan_query.collect(engine=engine)
-    summaries = engine.gather_io_summary()
-    assert sorted(summaries) == list(range(engine.nranks))
+    with pytest.raises(pl.exceptions.ComputeError, match="shut down or reset"):
+        scan_query.collect(engine=engine)
+    scan_query.collect(engine=reset)
+    summaries = reset.gather_io_summary()
+    assert sorted(summaries) == list(range(reset.nranks))
     assert sum(s.num_ops for s in summaries.values()) > 0
