@@ -8,6 +8,7 @@ publish = false
 generate = [
     "cudf-polars-quent-store/filesystem",
     "dep:quent-browser-bundle-build",
+    "dep:quent-store",
 ]
 
 [lib]
@@ -21,8 +22,11 @@ uuid = "1"
 quent-browser-bundle.workspace = true
 quent-browser-bundle-build = { workspace = true, optional = true }
 quent-events = { workspace = true, features = ["serde"] }
+quent-nvtx-events.workspace = true
 quent-query-engine-analyzer.workspace = true
 quent-query-engine-browser = { workspace = true, features = ["wasm"] }
+quent-store = { workspace = true, optional = true }
+serde = { version = "1", features = ["derive"] }
 wasm-bindgen-futures = "=0.4.80"
 
 [build-dependencies]

@@ -231,6 +231,8 @@ def test_quent_lifecycle(
     )
 
     events = _stored_events(quent_output_root)
+    nvtx_events = _of_type(events, "NvtxEvent")
+    assert nvtx_events
     engine_events = _of_type(events, "Engine")
     assert len(engine_events) == 2
     assert engine_events[0]["id"] == str(quent_context.engine_id)

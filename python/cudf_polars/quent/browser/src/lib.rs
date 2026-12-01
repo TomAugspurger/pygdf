@@ -13,10 +13,30 @@ use cudf_polars_quent_store::{CudfPolarsEvent, EngineEvent, SCHEMA_DIGEST};
 use quent_events::Event;
 use quent_query_engine_analyzer::ui::UiAnalyzer;
 use quent_query_engine_browser::{BrowserError, BrowserService};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Browser-bundle model name shared by the producer and this analyzer.
 pub const MODEL_NAME: &str = "cudf-polars";
+pub const PAYLOAD_CODEC_V1: &str = "postcard+cudf-polars-browser-v1";
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct BrowserPayloadV1 {
+    pub(crate) events: Vec<Event<CudfPolarsEvent>>,
+    pub(crate) nvtx_contexts: Vec<NvtxContextEvents>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct BrowserPayloadV1Ref<'a> {
+    pub(crate) events: &'a [Event<CudfPolarsEvent>],
+    pub(crate) nvtx_contexts: &'a [NvtxContextEvents],
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct NvtxContextEvents {
+    pub(crate) context_id: Uuid,
+    pub(crate) events: Vec<Event<quent_nvtx_events::NvtxEvent>>,
+}
 
 pub(crate) fn engine_id(event: &Event<CudfPolarsEvent>) -> Option<Uuid> {
     matches!(
@@ -42,17 +62,51 @@ fn load_browser_service(
             bundle.metadata.schema_digest
         )));
     }
-    if bundle.metadata.codec != "postcard" {
-        return Err(BrowserError::incompatible_bundle(format!(
-            "unsupported cudf-polars event codec: {}",
-            bundle.metadata.codec
-        )));
+    let (events, nvtx_contexts) = match bundle.metadata.codec.as_str() {
+        "postcard" => (
+            postcard::from_bytes(bundle.payload).map_err(|error| {
+                BrowserError::invalid_bundle(format!(
+                    "unable to decode cudf-polars events: {error}"
+                ))
+            })?,
+            Vec::new(),
+        ),
+        PAYLOAD_CODEC_V1 => {
+            let payload: BrowserPayloadV1 =
+                postcard::from_bytes(bundle.payload).map_err(|error| {
+                    BrowserError::invalid_bundle(format!(
+                        "unable to decode cudf-polars browser payload: {error}"
+                    ))
+                })?;
+            (payload.events, payload.nvtx_contexts)
+        }
+        codec => {
+            return Err(BrowserError::incompatible_bundle(format!(
+                "unsupported cudf-polars event codec: {codec}"
+            )));
+        }
+    };
+    let known_contexts = bundle
+        .metadata
+        .context_ids
+        .iter()
+        .copied()
+        .collect::<HashSet<_>>();
+    let mut seen_nvtx_contexts = HashSet::new();
+    for context in &nvtx_contexts {
+        if !known_contexts.contains(&context.context_id) {
+            return Err(BrowserError::invalid_bundle(format!(
+                "NVTX context {} is absent from bundle metadata",
+                context.context_id
+            )));
+        }
+        if !seen_nvtx_contexts.insert(context.context_id) {
+            return Err(BrowserError::invalid_bundle(format!(
+                "duplicate NVTX context {}",
+                context.context_id
+            )));
+        }
     }
-
-    let events: Vec<Event<CudfPolarsEvent>> =
-        postcard::from_bytes(bundle.payload).map_err(|error| {
-            BrowserError::invalid_bundle(format!("unable to decode cudf-polars events: {error}"))
-        })?;
     let engine_ids = events.iter().filter_map(engine_id).collect::<HashSet<_>>();
     if engine_ids.len() != 1 {
         return Err(BrowserError::invalid_bundle(format!(
@@ -68,11 +122,13 @@ fn load_browser_service(
     }
     let analyzer =
         CudfPolarsUiAnalyzer::try_new(engine_id, events.into_iter()).map_err(BrowserError::from)?;
-    Ok(BrowserService::new(
-        analyzer,
-        engine_id,
-        bundle.metadata.context_ids,
-    ))
+    Ok(
+        BrowserService::new(analyzer, engine_id, bundle.metadata.context_ids).with_nvtx_events(
+            nvtx_contexts
+                .into_iter()
+                .map(|context| (context.context_id, context.events)),
+        ),
+    )
 }
 
 fn bundle_decode_error(error: quent_browser_bundle::Error) -> BrowserError {

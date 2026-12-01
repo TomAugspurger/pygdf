@@ -62,7 +62,7 @@ def _local_ipv4_address() -> str:
 class QuentSession:
     """Own one collector-backed generated context and its active FSM handles."""
 
-    def __init__(self, collector_address: str) -> None:
+    def __init__(self, collector_address: str, *, capture_nvtx: bool = True) -> None:
         if _quent is None:  # pragma: no cover
             raise ImportError(
                 "Quent tracing requires the cudf-polars Quent extension. "
@@ -74,7 +74,8 @@ class QuentSession:
         self._evaluations: dict[uuid.UUID, quent_bindings.EvaluateRunningHandle] = {}
         self._actors: dict[uuid.UUID, quent_bindings.ActorRunningHandle] = {}
         self._binding_context = _quent.Context(
-            _quent.ExporterOptions.collector(collector_address)
+            _quent.ExporterOptions.collector(collector_address),
+            capture_nvtx=capture_nvtx,
         )
         self._closed = False
 
@@ -123,6 +124,7 @@ class QuentControllerRuntime:
         config: QuentConfig,
         *,
         backend: str,
+        capture_nvtx: bool = True,
     ) -> QuentControllerRuntime:
         """Start the Collector and create its controller runtime."""
         with contextlib.ExitStack() as cleanup:
@@ -131,7 +133,7 @@ class QuentControllerRuntime:
             collector_address = collector.address
             if collector_address is None:  # pragma: no cover - Collector invariant
                 raise RuntimeError("Quent Collector did not advertise an address")
-            session = QuentSession(collector_address)
+            session = QuentSession(collector_address, capture_nvtx=capture_nvtx)
             cleanup.callback(session.close)
             engine_handle = (
                 session.binding_context.engine_observer()

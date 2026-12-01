@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """
@@ -10,6 +10,7 @@ pylibcudf to execute the plans on device.
 
 from __future__ import annotations
 
+from cudf_polars import _nvtx as _nvtx
 from cudf_polars._version import __git_commit__, __version__
 from cudf_polars.callback import execute_with_cudf
 from cudf_polars.dsl.translate import Translator
@@ -19,6 +20,7 @@ from cudf_polars.unstable import UnstableWarning
 from cudf_polars.utils.versions import _ensure_polars_version
 
 _ensure_polars_version()
+del _nvtx
 del _ensure_polars_version
 
 __all__: list[str] = [

@@ -44,6 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "cudf_polars_quent_browser::generate::generate_bundle".to_owned(),
         ),
         collector_server: true,
+        nvtx: quent_schema_codegen_python::NvtxSupport::Enabled,
         ..Default::default()
     };
     let out_dir = PathBuf::from(std::env::var("OUT_DIR")?);

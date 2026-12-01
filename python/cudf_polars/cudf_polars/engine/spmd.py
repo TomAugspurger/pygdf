@@ -820,6 +820,9 @@ class SPMDEngine(StreamingEngine):
                 self._quent_runtime = QuentControllerRuntime.create(
                     quent_context,
                     backend="spmd",
+                    # Rank zero also owns a worker runtime in this process.
+                    # That worker captures both controller- and worker-side NVTX.
+                    capture_nvtx=False,
                 )
                 collector_address = self._quent_runtime.collector_address
             quent_context, collector_address = synchronize_quent_configuration(

@@ -42,6 +42,7 @@ requirements:
     - rust =1.97
     - ${{ compiler("c") }}
     - ${{ stdlib("c") }}
+    - libclang
   host:
     # Keep the maturin pin in sync with [build-system] in python/cudf_polars/quent/bridge/pyproject.toml.
     - maturin >=1.14,<2
