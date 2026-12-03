@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+mod byte_counter;
 mod construction;
 mod entities;
 mod query_bundle;
@@ -24,6 +25,7 @@ use quent_ui::{
 };
 use uuid::Uuid;
 
+use self::byte_counter::ByteCounterReading;
 use crate::{
     actor::ActorSpan,
     evaluate::EvaluateSpan,
@@ -40,6 +42,7 @@ pub struct CudfPolarsUiAnalyzer {
     pub(super) evaluates: Vec<EvaluateSpan>,
     pub(super) evaluate_indices: HashMap<Uuid, usize>,
     pub(super) memory_samples: Vec<MemorySampleSpan>,
+    byte_counters_by_query: HashMap<Uuid, Vec<ByteCounterReading>>,
     pub(super) resources: HashMap<Uuid, DeclaredResource>,
     pub(super) resource_groups: HashMap<Uuid, DeclaredResourceGroup>,
 }

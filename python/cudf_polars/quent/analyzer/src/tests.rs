@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use quent_analyzer::AnalyzerError;
-use quent_dynamic_attributes::{DynamicAttributes, DynamicValue};
+use quent_dynamic_attributes::{DynamicAttributes, DynamicList, DynamicValue};
 use quent_events::{EntityRef, Event, EventModel};
 use quent_query_engine_analyzer::ui::{QuentViewer, UiAnalyzer};
 use quent_query_engine_ui::{OperatorFilter, QueryFilter};
@@ -21,8 +21,8 @@ use crate::{
         ActorEvent, ColumnSchema, CudfPolars, CudfPolarsEvent, DataFrameSchema, EngineEvent,
         EvaluateEvent, Implementation, JoinFilterPushdownDetails, MemoryResourceOccupancyEvent,
         OperatorEvent, OperatorSchemas, OperatorStatistics, PlanEvent, ProcessorEvent, QueryEvent,
-        QueryGroupEvent, RuntimePrefilterStatistics, SampledMemoryResourceEvent, ThreadPoolEvent,
-        WorkerEvent,
+        QueryGroupEvent, RapidsMpfByteCounterEvent, RuntimePrefilterStatistics,
+        SampledMemoryResourceEvent, ThreadPoolEvent, WorkerEvent,
     },
     resource::{EVALUATE_ENTITY_TYPE, PROCESSOR_RESOURCE_TYPE},
 };
@@ -86,6 +86,7 @@ fn builds_query_bundle_from_generated_events() {
     let idle_worker_id = Uuid::now_v7();
     let query_group_id = Uuid::now_v7();
     let query_id = Uuid::now_v7();
+    let other_query_id = Uuid::now_v7();
     let plan_id = Uuid::now_v7();
     let idle_plan_id = Uuid::now_v7();
     let operator_id = Uuid::now_v7();
@@ -97,7 +98,7 @@ fn builds_query_bundle_from_generated_events() {
     let incomplete_evaluate_id = Uuid::now_v7();
     let sampled_memory_id = Uuid::now_v7();
     let memory_occupancy_id = Uuid::now_v7();
-    let events = vec![
+    let mut events = vec![
         Event::new(
             engine_id,
             1,
@@ -434,6 +435,69 @@ fn builds_query_bundle_from_generated_events() {
         ),
     ];
 
+    events.extend([
+        Event::new(
+            other_query_id,
+            4,
+            CudfPolarsEvent::Query(QueryEvent::Initialized {
+                seq: 0,
+                instance_name: "iteration-2".to_owned(),
+                query_group: EntityRef::new(query_group_id, ()),
+            }),
+        ),
+        Event::new(
+            other_query_id,
+            5,
+            CudfPolarsEvent::Query(QueryEvent::Planning { seq: 1 }),
+        ),
+        Event::new(
+            other_query_id,
+            6,
+            CudfPolarsEvent::Query(QueryEvent::Executing { seq: 2 }),
+        ),
+        Event::new(
+            Uuid::now_v7(),
+            7,
+            CudfPolarsEvent::Plan(PlanEvent::Declared {
+                instance_name: "logical".to_owned(),
+                query: EntityRef::new(other_query_id, ()),
+                parent_plan: None,
+                worker: Some(EntityRef::new(worker_id, ())),
+                edges: vec![],
+            }),
+        ),
+        Event::new(
+            other_query_id,
+            21,
+            CudfPolarsEvent::Query(QueryEvent::Completed { seq: 3 }),
+        ),
+    ]);
+    for (worker, name, value, stopped) in [
+        (worker_id, "alloc-device-bytes", 88.5, true),
+        (idle_worker_id, "shuffle-payload-recv", 16.0, false),
+        (foreign_worker_id, "alloc-device-bytes", 999.0, true),
+    ] {
+        let id = Uuid::now_v7();
+        let event = |timestamp, data| {
+            Event::new(id, timestamp, CudfPolarsEvent::RapidsMpfByteCounter(data))
+        };
+        events.extend([
+            event(12, RapidsMpfByteCounterEvent::Sampled { value }),
+            event(
+                5,
+                RapidsMpfByteCounterEvent::Started {
+                    query: EntityRef::new(query_id, ()),
+                    worker: EntityRef::new(worker, ()),
+                    stat_name: name.to_owned(),
+                },
+            ),
+            event(8, RapidsMpfByteCounterEvent::Sampled { value: 1000.0 }),
+        ]);
+        if stopped {
+            events.push(event(13, RapidsMpfByteCounterEvent::Stopped));
+        }
+    }
+
     let analyzer = CudfPolarsUiAnalyzer::try_new(engine_id, events.into_iter()).unwrap();
     let bundle = analyzer.query_bundle(query_id).unwrap();
 
@@ -453,6 +517,54 @@ fn builds_query_bundle_from_generated_events() {
             })
     );
     assert_eq!(bundle.entities.plans.len(), 2);
+    let other_bundle = analyzer.query_bundle(other_query_id).unwrap();
+    assert!(
+        other_bundle
+            .entities
+            .query
+            .custom_attributes
+            .iter()
+            .all(|attribute| attribute.key != "rapidsmpf_byte_counters")
+    );
+    let counters = bundle
+        .entities
+        .query
+        .custom_attributes
+        .iter()
+        .find(|attribute| attribute.key == "rapidsmpf_byte_counters")
+        .and_then(|attribute| attribute.value.as_ref());
+    let Some(DynamicValue::List(DynamicList::Struct(counters))) = counters else {
+        panic!("expected byte counter readings")
+    };
+    assert_eq!(counters.len(), 2);
+    for (worker, name, value, complete) in [
+        (worker_id, "alloc-device-bytes", 88.5, 1),
+        (idle_worker_id, "shuffle-payload-recv", 16.0, 0),
+    ] {
+        let get = |attributes: &quent_dynamic_attributes::DynamicStruct, key| {
+            attributes
+                .0
+                .iter()
+                .find(|attribute| attribute.key == key)
+                .and_then(|attribute| attribute.value.clone())
+        };
+        let reading = counters
+            .iter()
+            .find(|reading| {
+                get(reading, "worker_id") == Some(DynamicValue::String(worker.to_string()))
+            })
+            .expect("expected a reading for this worker");
+        assert_eq!(
+            get(reading, "stat_name"),
+            Some(DynamicValue::String(name.to_owned()))
+        );
+        assert_eq!(get(reading, "value"), Some(DynamicValue::F64(value)));
+        assert_eq!(
+            get(reading, "sample_time_unix_ns"),
+            Some(DynamicValue::U64(12))
+        );
+        assert_eq!(get(reading, "complete"), Some(DynamicValue::U8(complete)));
+    }
     assert!(bundle.entities.workers.contains_key(&idle_worker_id));
     assert!(!bundle.entities.workers.contains_key(&foreign_worker_id));
     let quent_ui::ResourceTree::ResourceGroup(resource_root) = &bundle.resource_tree else {
@@ -667,6 +779,29 @@ fn imports_generated_filesystem_layout() {
         events[0].data,
         CudfPolarsEvent::Engine(EngineEvent::Init { .. })
     ));
+
+    let counter_dir = context.join("RapidsMPFByteCounter");
+    std::fs::create_dir_all(&counter_dir).unwrap();
+    let event = Event::new(
+        Uuid::now_v7(),
+        2,
+        RapidsMpfByteCounterEvent::Sampled { value: 64.0 },
+    );
+    std::fs::write(
+        counter_dir.join("events.ndjson"),
+        format!("{}\n", serde_json::to_string(&event).unwrap()),
+    )
+    .unwrap();
+    assert!(
+        Viewer::import_events(&context)
+            .unwrap()
+            .any(|event| matches!(
+                event.data,
+                CudfPolarsEvent::RapidsMpfByteCounter(RapidsMpfByteCounterEvent::Sampled {
+                    value: 64.0
+                })
+            ))
+    );
 }
 
 #[test]

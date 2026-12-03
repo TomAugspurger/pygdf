@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use quent_analyzer::{AnalyzerResult, Entity, Span};
+use quent_dynamic_attributes::{DynamicAttribute, DynamicList};
 use quent_query_engine_analyzer::{
     EngineEntity, OperatorEntity, PlanEntity, PortEntity, QueryEngineModel, QueryEntity,
     WorkerEntity,
@@ -17,7 +18,7 @@ use quent_ui::{
 };
 use uuid::Uuid;
 
-use super::CudfPolarsUiAnalyzer;
+use super::{CudfPolarsUiAnalyzer, byte_counter::ByteCounterReading};
 use crate::resource::{
     DATA_CHANNEL_RESOURCE_TYPE, DEVICE_MEMORY_RESOURCE_TYPE, EVALUATE_ENTITY_TYPE,
     PROCESSOR_RESOURCE_TYPE, SAMPLED_MEMORY_RESOURCE_TYPE,
@@ -242,9 +243,16 @@ impl CudfPolarsUiAnalyzer {
         .into_iter()
         .collect();
 
+        let mut query_ui = query.to_ui()?;
+        if let Some(readings) = self.byte_counters_by_query.get(&query_id) {
+            query_ui.custom_attributes.push(DynamicAttribute::list(
+                "rapidsmpf_byte_counters",
+                DynamicList::Struct(readings.iter().map(ByteCounterReading::to_ui).collect()),
+            ));
+        }
         let entities = QueryEntities {
             engine: view.engine()?.to_ui()?,
-            query: query.to_ui()?,
+            query: query_ui,
             workers: view
                 .workers()
                 .map(|worker| (worker.id(), worker.to_ui(epoch)))

@@ -340,6 +340,8 @@ class QuentWorkerRuntime:
             interval_s=interval_s,
             quent_session=self.session,
             query_id=query_id,
+            worker_id=self.worker_resources.worker_id,
+            statistics=self.br.statistics,
         ):
             yield state
 

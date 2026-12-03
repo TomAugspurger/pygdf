@@ -34,7 +34,10 @@ update and verification checklist.
   - `construction.rs` assembles the model, execution spans, and declared
     resources from the event stream.
   - `query_bundle.rs` builds the query, plan, operator, and resource views used
-    by the UI.
+    by the UI. When RapidsMPF byte counters were sampled, the query bundle
+    includes a `rapidsmpf_byte_counters` custom attribute with the latest
+    cumulative reading per worker stream. These readings are not occupancy
+    usages or query-local byte totals.
   - `entities.rs` implements filtered and paginated entity lists.
   - `timeline.rs` builds individual and bulk resource timelines.
   - `mod.rs` connects these operations through the Quent analyzer interface.

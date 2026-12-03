@@ -342,6 +342,23 @@ metrics:
     samples:
       sampled: {}
 
+  RapidsMPFByteCounter:
+    doc: >-
+      Raw cumulative byte counter from the worker's RapidsMPF statistics.
+      The query defines the sampling window; readings can include bytes
+      recorded before the query began.
+    type: f64
+    unit: By
+    events:
+      started:
+        attributes:
+          query: { scope-ref: Query }
+          worker: { ref: Worker }
+          stat_name: string
+      stopped: {}
+    samples:
+      sampled: {}
+
 fsms:
   Engine:
     doc: A cudf-polars streaming engine.

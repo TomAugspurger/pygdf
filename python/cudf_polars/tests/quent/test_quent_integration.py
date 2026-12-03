@@ -17,11 +17,14 @@ import pytest
 
 import polars as pl
 
+from rapidsmpf.statistics import Statistics
+
 from cudf_polars.utils.config import ConfigOptions
 
 pytest.importorskip("cudf_polars_quent")
 
 import cudf_polars.quent._runtime
+from cudf_polars.quent._runtime import QuentControllerRuntime, QuentWorkerRuntime
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterator
@@ -82,6 +85,59 @@ def _stored_events(root: Path) -> list[dict[str, Any]]:
 
 def _of_type(events: list[dict[str, Any]], entity: str) -> list[dict[str, Any]]:
     return [event for event in events if entity in event["data"]]
+
+
+def test_rapidsmpf_byte_counter_streams(quent_context: QuentConfig) -> None:
+    # Only the initial and final snapshots run for this short query.
+    config = dataclasses.replace(quent_context, device_memory_poll_interval_s=60)
+    controller = QuentControllerRuntime.create(config, backend="test")
+    worker_id, query_id = uuid.uuid4(), uuid.uuid4()
+    stats = Statistics(enable=True)
+    br = MagicMock(statistics=stats)
+    br.device_mr_adaptor.return_value.current_allocated = 0
+    br.host_mr.current_allocated = 0
+    stats.add_stat("alloc-device-bytes", 1_234_567)
+    stats.add_stat("reserve-device-waiting-requests", 3)
+    try:
+        worker = QuentWorkerRuntime.create(
+            config,
+            controller.collector_address,
+            worker_id=worker_id,
+            rank=0,
+            nranks=1,
+            instance_name="worker",
+            br=br,
+        )
+        try:
+            with (
+                controller.query(query_id, query_config=config.query),
+                worker.query(query_id),
+            ):
+                stats.add_stat("alloc-device-bytes", 1)
+                stats.add_stat("copy-device-to-host-bytes", 64)
+        finally:
+            worker.close()
+    finally:
+        controller.close()
+
+    entity = "RapidsMPFByteCounter"
+    streams: dict[str, list[Any]] = {}
+    for event in _of_type(_stored_events(config.run_root), entity):
+        streams.setdefault(event["id"], []).append(event["data"][entity])
+    assert len(streams) == 2
+    assert {
+        stream[0]["Started"]["stat_name"]: stream[1:-1] for stream in streams.values()
+    } == {
+        "alloc-device-bytes": [
+            {"Sampled": {"value": 1_234_567}},
+            {"Sampled": {"value": 1_234_568}},
+        ],
+        "copy-device-to-host-bytes": [{"Sampled": {"value": 64}}],
+    }
+    for stream in streams.values():
+        assert stream[0]["Started"]["worker"]["target"] == str(worker_id)
+        assert stream[0]["Started"]["query"]["target"] == str(query_id)
+        assert stream[-1] == "Stopped"
 
 
 def _disable_logging(level: int) -> None:
