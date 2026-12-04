@@ -86,6 +86,7 @@ async def pushdown_filter_actor(
                         ch_in=ch_target,
                         max_bytes=dynamic_planning.sample_byte_count,
                         ch_in_chunk_count=target_metadata.local_count,
+                        quent_state=ir_context.actor_bound_quent_ir_execution_state,
                     ),
                     ChunkSampler(
                         context=context,
@@ -98,6 +99,7 @@ async def pushdown_filter_actor(
                         cardinality_columns=names_to_indices(
                             ir.domain_on, ir.children[1].schema
                         ),
+                        quent_state=ir_context.actor_bound_quent_ir_execution_state,
                     ),
                 ),
                 collective_id,
@@ -140,6 +142,10 @@ async def pushdown_filter_actor(
                         ch_target,
                         target_sample.local_sample.chunks,
                         target_metadata,
+                        reservation_context=reservation_context(
+                            ir_context.actor_bound_quent_ir_execution_state,
+                            ReservationSite.CHANNEL_SEND,
+                        ),
                     ),
                 )
             else:
@@ -148,7 +154,9 @@ async def pushdown_filter_actor(
                 if domain_indices != tuple(range(len(domain.schema))):
                     raise ValueError("Pushdown filter domains must contain only keys")
 
-                execution = PrefilterExecution(context)
+                execution = PrefilterExecution(
+                    context, ir_context.actor_bound_quent_ir_execution_state
+                )
                 ch_target_replay: Channel[TableChunk] = context.create_channel()
                 ch_domain_replay: Channel[TableChunk] = context.create_channel()
                 execution.add_channel(ch_target_replay)
@@ -160,6 +168,10 @@ async def pushdown_filter_actor(
                         ch_target,
                         target_sample.local_sample.chunks,
                         target_metadata,
+                        reservation_context=reservation_context(
+                            ir_context.actor_bound_quent_ir_execution_state,
+                            ReservationSite.CHANNEL_SEND,
+                        ),
                     )
                 )
                 execution.add_task(
@@ -169,6 +181,10 @@ async def pushdown_filter_actor(
                         ch_domain,
                         domain_sample.local_sample.chunks,
                         domain_metadata,
+                        reservation_context=reservation_context(
+                            ir_context.actor_bound_quent_ir_execution_state,
+                            ReservationSite.CHANNEL_SEND,
+                        ),
                     )
                 )
                 add_prefilter(

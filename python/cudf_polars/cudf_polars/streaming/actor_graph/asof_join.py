@@ -19,6 +19,7 @@ from rapidsmpf.streaming.core.message import Message
 from cudf_polars.containers import DataFrame
 from cudf_polars.dsl.ir import IR, AsofJoin
 from cudf_polars.dsl.utils.naming import names_to_indices
+from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.streaming.actor_graph.collectives.allgather import AllGatherManager
 from cudf_polars.streaming.actor_graph.dispatch import (
     generate_ir_sub_network,
@@ -39,6 +40,7 @@ from cudf_polars.streaming.actor_graph.utils import (
     gather_in_task_group,
     process_children,
     recv_metadata,
+    reservation_context,
     run_with_reservation,
     send_metadata,
     shutdown_on_error,
@@ -57,6 +59,7 @@ if TYPE_CHECKING:
     from rapidsmpf.streaming.core.context import Context
 
     from cudf_polars.dsl.ir import IRExecutionContext
+    from cudf_polars.quent._context import ActorBoundQuentIRExecutionState
     from cudf_polars.streaming.actor_graph.dispatch import SubNetGenerator
 
 
@@ -82,11 +85,21 @@ async def _gather_right(
     channel: Channel[TableChunk],
     *,
     collective_id: int,
+    quent_state: ActorBoundQuentIRExecutionState | None,
 ) -> ChunkStore:
     """Gather right chunks into registered spillable storage in rank order."""
-    store = ChunkStore(context)
+    store = ChunkStore(
+        context, reservation_context(quent_state, ReservationSite.CHUNK_STORE_INSERT)
+    )
     try:
-        async with AllGatherManager(context, comm, collective_id) as allgather:
+        async with AllGatherManager(
+            context,
+            comm,
+            collective_id,
+            reservation_context=reservation_context(
+                quent_state, ReservationSite.ASOF_GATHER_RIGHT
+            ),
+        ) as allgather:
             with allgather.inserting() as inserter:
                 while (msg := await channel.recv(context)) is not None:
                     await inserter.insert(
@@ -660,7 +673,15 @@ class _AsofCursor:
             self.context, self.ir_context, endpoint_bytes, self._left_endpoint_chunk
         )
         stream = self.ir_context.get_cuda_stream()
-        async with AllGatherManager(self.context, comm, collective_id) as allgather:
+        async with AllGatherManager(
+            self.context,
+            comm,
+            collective_id,
+            reservation_context=reservation_context(
+                self.ir_context.actor_bound_quent_ir_execution_state,
+                ReservationSite.ENDPOINTS_ALLGATHER,
+            ),
+        ) as allgather:
             with allgather.inserting() as inserter:
                 await inserter.insert(comm.rank, local)
             gathered = await allgather.extract_concatenated(
@@ -840,7 +861,11 @@ async def asof_join_actor(
                 # TODO: For large right inputs, use sparse exchange to send each rank
                 # its needed right rows and predecessor state instead of broadcasting.
                 right_store = await _gather_right(
-                    context, comm, ch_right, collective_id=right_gather_id
+                    context,
+                    comm,
+                    ch_right,
+                    collective_id=right_gather_id,
+                    quent_state=ir_context.actor_bound_quent_ir_execution_state,
                 )
                 right_source = _iter_buffered_chunks(context, right_store)
             output_metadata = ChannelMetadata(
@@ -863,6 +888,10 @@ async def asof_join_actor(
                         TableChunk.from_message(msg, br=context.br()),
                         msg.sequence_number,
                         tracer=tracer,
+                        reservation_context=reservation_context(
+                            ir_context.actor_bound_quent_ir_execution_state,
+                            ReservationSite.CHANNEL_SEND,
+                        ),
                     )
             else:
                 cursor = _AsofCursor(
@@ -894,6 +923,10 @@ async def asof_join_actor(
                             result,
                             msg.sequence_number,
                             tracer=tracer,
+                            reservation_context=reservation_context(
+                                ir_context.actor_bound_quent_ir_execution_state,
+                                ReservationSite.CHANNEL_SEND,
+                            ),
                         )
                         del chunk, result
                     # A later disorder cannot change a completed match, but must fail

@@ -101,6 +101,7 @@ if TYPE_CHECKING:
 
     from cudf_polars.dsl.expr import NamedExpr
     from cudf_polars.dsl.ir import IR, IRExecutionContext
+    from cudf_polars.quent._context import ActorBoundQuentIRExecutionState
     from cudf_polars.streaming.actor_graph.dispatch import SubNetGenerator
     from cudf_polars.streaming.actor_graph.join_planning import JoinInput
     from cudf_polars.streaming.actor_graph.prefilter import (
@@ -545,7 +546,15 @@ async def broadcast_join(
         del large_chunk
         output_rows += output_chunk.shape[0]
         await send_chunk(
-            context, ch_out, output_chunk, msg.sequence_number, tracer=tracer
+            context,
+            ch_out,
+            output_chunk,
+            msg.sequence_number,
+            tracer=tracer,
+            reservation_context=reservation_context(
+                ir_context.actor_bound_quent_ir_execution_state,
+                ReservationSite.CHANNEL_SEND,
+            ),
         )
 
     if prefilter_statistics is not None:
@@ -637,6 +646,7 @@ def make_prefilter_execution(
         context,
         ch_left,
         ch_right,
+        ir_context.actor_bound_quent_ir_execution_state,
         reservation_context=reservation_context(
             ir_context.actor_bound_quent_ir_execution_state,
             ReservationSite.PREFILTER_PROJECT_KEYS,
@@ -673,6 +683,10 @@ def make_prefilter_execution(
                     candidate.domain.channel,
                     sample.local_sample.chunks,
                     candidate.domain.metadata,
+                    reservation_context=reservation_context(
+                        ir_context.actor_bound_quent_ir_execution_state,
+                        ReservationSite.CHANNEL_SEND,
+                    ),
                 )
             )
 
@@ -913,6 +927,10 @@ async def _join_chunks(
             output_chunk,
             left_msg.sequence_number,
             tracer=tracer,
+            reservation_context=reservation_context(
+                ir_context.actor_bound_quent_ir_execution_state,
+                ReservationSite.CHANNEL_SEND,
+            ),
         )
 
     await ch_out.drain(context)
@@ -1069,8 +1087,12 @@ async def _adjust_ordered_join_side(
             context,
             ch_out,
             ch_in,
-            ChunkStore(context),
+            ChunkStore(context, None),
             output_metadata,
+            reservation_context=reservation_context(
+                ir_context.actor_bound_quent_ir_execution_state,
+                ReservationSite.CHANNEL_SEND,
+            ),
         )
         return
 
@@ -1498,6 +1520,7 @@ async def collect_samples(
     collective_id: int,
     *,
     reservation_context: ReservationContext,
+    quent_state: ActorBoundQuentIRExecutionState | None,
 ) -> None:
     """Sample inputs and attach aggregate estimates to their planning state."""
     if not inputs:
@@ -1538,6 +1561,7 @@ async def collect_samples(
                 ch_in_chunk_count=input_.metadata.local_count,
                 cardinality_estimator=cardinality_estimator,
                 cardinality_columns=cardinality_columns,
+                quent_state=quent_state,
             )
         )
     samples = await sample_inputs(
@@ -1581,6 +1605,7 @@ async def resolve_prefilters(
     collective_id: int,
     *,
     reservation_context: ReservationContext,
+    quent_state: ActorBoundQuentIRExecutionState | None,
 ) -> None:
     """Resolve optional prefilters after selecting the join strategy."""
     config = executor.join_filter_pushdown
@@ -1608,6 +1633,7 @@ async def resolve_prefilters(
         executor.dynamic_planning.sample_byte_count,
         collective_id,
         reservation_context=reservation_context,
+        quent_state=quent_state,
     )
     choose_prefilters(
         join_state,
@@ -1707,8 +1733,14 @@ async def choose_strategy(
     *,
     tracer: ActorTracer | None,
     reservation_context: ReservationContext,
+    quent_state: ActorBoundQuentIRExecutionState | None,
 ) -> JoinStrategy:
     """Collect any required samples and choose broadcast vs shuffle."""
+    sample_store_context = (
+        None
+        if quent_state is None
+        else quent_state.reservation_context(ReservationSite.CHUNK_STORE_INSERT)
+    )
     left, right = ir.children[:2]
     left_metadata = join_state.left.metadata
     right_metadata = join_state.right.metadata
@@ -1743,11 +1775,11 @@ async def choose_strategy(
     )
     if chunkwise:
         join_state.left.sample = TableSizeStats(
-            local_sample=TableSample(ChunkStore(context)),
+            local_sample=TableSample(ChunkStore(context, sample_store_context)),
             total_chunks=left_metadata.local_count,
         )
         join_state.right.sample = TableSizeStats(
-            local_sample=TableSample(ChunkStore(context)),
+            local_sample=TableSample(ChunkStore(context, sample_store_context)),
             total_chunks=right_metadata.local_count,
         )
     elif (
@@ -1767,11 +1799,11 @@ async def choose_strategy(
         if tracer is not None:
             tracer.decision = "ordered"
         join_state.left.sample = TableSizeStats(
-            local_sample=TableSample(ChunkStore(context)),
+            local_sample=TableSample(ChunkStore(context, sample_store_context)),
             total_chunks=left_metadata.local_count,
         )
         join_state.right.sample = TableSizeStats(
-            local_sample=TableSample(ChunkStore(context)),
+            local_sample=TableSample(ChunkStore(context, sample_store_context)),
             total_chunks=right_metadata.local_count,
         )
         await resolve_prefilters(
@@ -1784,6 +1816,7 @@ async def choose_strategy(
             executor,
             collective_ids.size_estimate,
             reservation_context=reservation_context,
+            quent_state=quent_state,
         )
         return ordered_strategy
     else:
@@ -1795,6 +1828,7 @@ async def choose_strategy(
             executor.dynamic_planning.sample_byte_count,
             collective_ids.size_estimate,
             reservation_context=reservation_context,
+            quent_state=quent_state,
         )
 
     left_sample = join_state.left.sample
@@ -1872,6 +1906,7 @@ async def choose_strategy(
         executor,
         collective_ids.size_estimate,
         reservation_context=reservation_context,
+        quent_state=quent_state,
     )
     return strategy
 
@@ -1961,6 +1996,7 @@ async def join_actor(
                 ir_context.actor_bound_quent_ir_execution_state,
                 ReservationSite.PLANNING_COLLECTIVE,
             ),
+            quent_state=ir_context.actor_bound_quent_ir_execution_state,
         )
         for candidate in join_state.candidates:
             if candidate.decision is None:
@@ -2001,6 +2037,10 @@ async def join_actor(
                     ch_left,
                     left_sample.local_sample.chunks,
                     left_metadata,
+                    reservation_context=reservation_context(
+                        ir_context.actor_bound_quent_ir_execution_state,
+                        ReservationSite.CHANNEL_SEND,
+                    ),
                 ),
                 replay_buffered_channel(
                     context,
@@ -2008,6 +2048,10 @@ async def join_actor(
                     ch_right,
                     right_sample.local_sample.chunks,
                     right_metadata,
+                    reservation_context=reservation_context(
+                        ir_context.actor_bound_quent_ir_execution_state,
+                        ReservationSite.CHANNEL_SEND,
+                    ),
                 ),
                 *prefilter_execution.tasks,
             ]

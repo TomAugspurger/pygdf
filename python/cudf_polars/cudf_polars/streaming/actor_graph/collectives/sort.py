@@ -87,6 +87,7 @@ if TYPE_CHECKING:
     from rapidsmpf.streaming.core.context import Context
 
     from cudf_polars.dsl.ir import IRExecutionContext
+    from cudf_polars.quent._context import ActorBoundQuentIRExecutionState
     from cudf_polars.streaming.actor_graph.dispatch import SubNetGenerator
     from cudf_polars.streaming.actor_graph.tracing import ActorTracer
     from cudf_polars.typing import Schema
@@ -168,7 +169,17 @@ async def _simple_top_or_bottom_k(
             ir_context=ir_context,
         )
 
-    await send_chunk(context, ch_out, chunk, comm.rank, tracer=tracer)
+    await send_chunk(
+        context,
+        ch_out,
+        chunk,
+        comm.rank,
+        tracer=tracer,
+        reservation_context=reservation_context(
+            ir_context.actor_bound_quent_ir_execution_state,
+            ReservationSite.CHANNEL_SEND,
+        ),
+    )
 
     await ch_out.drain(context)
 
@@ -182,6 +193,7 @@ async def _sample_chunks_for_size_estimate(
     collective_ids: list[int],
     *,
     reservation_context: ReservationContext,
+    quent_state: ActorBoundQuentIRExecutionState | None,
 ) -> tuple[ChunkStore, int]:
     """
     Sample chunks and estimate total data size to derive num_partitions dynamically.
@@ -199,6 +211,7 @@ async def _sample_chunks_for_size_estimate(
         sample_byte_count,
         metadata_in.local_count,
         reservation_context=reservation_context,
+        quent_state=quent_state,
     )
 
     # Allgather to get global size estimate across all ranks
@@ -286,11 +299,14 @@ async def _receive_and_buffer_chunks(
 
 
 async def _forward_from_chunk_store(
-    context: Context, ch_out: Channel[TableChunk], chunk_store: ChunkStore
+    context: Context,
+    ch_out: Channel[TableChunk],
+    chunk_store: ChunkStore,
+    send_context: ReservationContext,
 ) -> None:
     """Forward buffered messages from a ChunkStore into a channel."""
     for msg in chunk_store:
-        await ch_out.send(context, msg)
+        await ch_out.send(context, msg, reservation_context=send_context)
     await ch_out.drain(context)
 
 
@@ -407,7 +423,17 @@ async def _extract_partitions_and_send(
                 table, df.stream, exclusive_view=True, br=context.br()
             )
             del df, table
-            await send_chunk(context, ch_out, chunk, partition_id, tracer=tracer)
+            await send_chunk(
+                context,
+                ch_out,
+                chunk,
+                partition_id,
+                tracer=tracer,
+                reservation_context=reservation_context(
+                    ir_context.actor_bound_quent_ir_execution_state,
+                    ReservationSite.CHANNEL_SEND,
+                ),
+            )
 
 
 def _can_sort_chunkwise(
@@ -560,7 +586,14 @@ async def sort_actor(
             while (msg := await ch_in.recv(context)) is not None:
                 if tracer is not None:
                     tracer.add_chunk()
-                await ch_out.send(context, msg)
+                await ch_out.send(
+                    context,
+                    msg,
+                    reservation_context=reservation_context(
+                        ir_context.actor_bound_quent_ir_execution_state,
+                        ReservationSite.CHANNEL_SEND,
+                    ),
+                )
             await ch_out.drain(context)
             return
 
@@ -603,9 +636,20 @@ async def sort_actor(
                 ir_context.actor_bound_quent_ir_execution_state,
                 ReservationSite.SAMPLE_STATISTICS,
             ),
+            quent_state=ir_context.actor_bound_quent_ir_execution_state,
         )
 
-        chunk_store = ChunkStore(context)
+        chunk_store = ChunkStore(
+            context,
+            reservation_context(
+                ir_context.actor_bound_quent_ir_execution_state,
+                ReservationSite.CHUNK_STORE_INSERT,
+            ),
+        )
+        send_context = reservation_context(
+            ir_context.actor_bound_quent_ir_execution_state,
+            ReservationSite.CHANNEL_SEND,
+        )
         _, local_candidates_list = await gather_in_task_group(
             replay_buffered_channel(
                 context,
@@ -613,6 +657,7 @@ async def sort_actor(
                 ch_in,
                 sampled_chunks,
                 metadata_in,
+                reservation_context=send_context,
             ),
             _receive_and_buffer_chunks(
                 context,
@@ -639,7 +684,9 @@ async def sort_actor(
         )
 
         await gather_in_task_group(
-            _forward_from_chunk_store(context, ch_chunk_store, chunk_store),
+            _forward_from_chunk_store(
+                context, ch_chunk_store, chunk_store, send_context
+            ),
             _global_sort(
                 context,
                 comm,

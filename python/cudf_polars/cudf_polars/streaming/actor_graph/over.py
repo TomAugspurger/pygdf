@@ -110,6 +110,7 @@ if TYPE_CHECKING:
 
     from cudf_polars.dsl.expr import Col
     from cudf_polars.dsl.ir import IR, GroupBy, IRExecutionContext, Select
+    from cudf_polars.quent._context import ActorBoundQuentIRExecutionState
     from cudf_polars.streaming.actor_graph.dispatch import SubNetGenerator
     from cudf_polars.streaming.actor_graph.utils import TableSizeStats
 
@@ -392,7 +393,13 @@ async def _allgather_and_broadcast(
     reduction_ir = plan.reduction_ir
     agg_select_ir = plan.agg_select_ir
 
-    buffer = ChunkStore(context)
+    buffer = ChunkStore(
+        context,
+        reservation_context(
+            ir_context.actor_bound_quent_ir_execution_state,
+            ReservationSite.CHUNK_STORE_INSERT,
+        ),
+    )
     partial_aggs: list[TableChunk] = []
 
     while (msg := await ch_in.recv(context)) is not None:
@@ -464,7 +471,17 @@ async def _allgather_and_broadcast(
             ir_context,
             global_agg_per_row_size,
         )
-        await send_chunk(context, ch_out, result, msg.sequence_number, tracer=tracer)
+        await send_chunk(
+            context,
+            ch_out,
+            result,
+            msg.sequence_number,
+            tracer=tracer,
+            reservation_context=reservation_context(
+                ir_context.actor_bound_quent_ir_execution_state,
+                ReservationSite.CHANNEL_SEND,
+            ),
+        )
 
     await ch_out.drain(context)
 
@@ -479,6 +496,7 @@ async def _choose_modulus(
     sample_byte_count: int,
     *,
     reservation_context: ReservationContext,
+    quent_state: ActorBoundQuentIRExecutionState | None,
 ) -> tuple[TableSizeStats, int]:
     """
     Sample input, AllGather size estimates, and derive the forward-shuffle modulus.
@@ -492,6 +510,7 @@ async def _choose_modulus(
         sample_byte_count,
         metadata_in.local_count,
         reservation_context=reservation_context,
+        quent_state=quent_state,
     )
     if comm.nranks > 1 and not metadata_in.duplicated:
         total_bytes, total_count = await allgather_reduce(
@@ -694,7 +713,17 @@ async def _reassemble_input_chunks(
                 )
                 del sorted_tbl
             del tbl
-            await send_chunk(context, ch_out, chunk, sequence_number, tracer=tracer)
+            await send_chunk(
+                context,
+                ch_out,
+                chunk,
+                sequence_number,
+                tracer=tracer,
+                reservation_context=reservation_context(
+                    ir_context.actor_bound_quent_ir_execution_state,
+                    ReservationSite.CHANNEL_SEND,
+                ),
+            )
 
 
 async def _shuffle_and_reassemble(
@@ -738,6 +767,7 @@ async def _shuffle_and_reassemble(
             ir_context.actor_bound_quent_ir_execution_state,
             ReservationSite.SAMPLE_STATISTICS,
         ),
+        quent_state=ir_context.actor_bound_quent_ir_execution_state,
     )
 
     ch_replay: Channel[TableChunk] = context.create_channel()
@@ -781,6 +811,10 @@ async def _shuffle_and_reassemble(
                     ch_in,
                     sample.local_sample.chunks,
                     metadata_in,
+                    reservation_context=reservation_context(
+                        ir_context.actor_bound_quent_ir_execution_state,
+                        ReservationSite.CHANNEL_SEND,
+                    ),
                 ),
             )
 

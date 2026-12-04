@@ -99,11 +99,24 @@ def reservation_context(
 
 
 class ChunkStore:
-    """Ordered spillable buffer for Messages."""
+    """
+    Ordered spillable buffer for Messages.
 
-    def __init__(self, ctx: Context) -> None:
+    Parameters
+    ----------
+    ctx
+        The streaming context.
+    reservation_context
+        Attribution token of the retaining Actor, recorded as the owner of
+        any stored message that is spilled. None leaves messages unattributed.
+    """
+
+    def __init__(
+        self, ctx: Context, reservation_context: ReservationContext | None
+    ) -> None:
         self._mids: deque[int] = deque()
         self._store = ctx.spillable_messages()
+        self._reservation_context = reservation_context
 
     def __len__(self) -> int:
         """Return the number of messages in the store."""
@@ -115,9 +128,21 @@ class ChunkStore:
             self._store.extract(mid=mid)
         self._mids.clear()
 
-    def insert(self, msg: Message) -> None:
-        """Insert a message into the store."""
-        self._mids.append(self._store.insert(msg))
+    def insert(
+        self, msg: Message, *, reservation_context: ReservationContext | None = None
+    ) -> None:
+        """
+        Insert a message into the store.
+
+        ``reservation_context`` overrides the store's owner token for this
+        message.
+        """
+        self._mids.append(
+            self._store.insert(
+                msg,
+                reservation_context=reservation_context or self._reservation_context,
+            )
+        )
 
     def __iter__(self) -> Generator[Message, None, None]:
         """Yield messages in insertion order, draining the store."""
@@ -814,6 +839,9 @@ async def chunkwise_evaluate(
         metadata if input_metadata is None else input_metadata
     )
 
+    send_context = reservation_context(
+        ir_context.actor_bound_quent_ir_execution_state, ReservationSite.CHANNEL_SEND
+    )
     received_any = False
     while (msg := await ch_in.recv(context)) is not None:
         received_any = True
@@ -837,7 +865,14 @@ async def chunkwise_evaluate(
             ir_context=chunk_ir_context,
             ordering_metadata=input_ordering_metadata,
         )
-        await send_chunk(context, ch_out, result, seq_num, tracer=tracer)
+        await send_chunk(
+            context,
+            ch_out,
+            result,
+            seq_num,
+            tracer=tracer,
+            reservation_context=send_context,
+        )
 
     if handle_empty_input and not received_any:
         chunk = empty_table_chunk(ir.children[0], context, ir_context.get_cuda_stream())
@@ -848,7 +883,14 @@ async def chunkwise_evaluate(
             ir_context=ir_context,
             ordering_metadata=input_ordering_metadata,
         )
-        await send_chunk(context, ch_out, result, 0, tracer=tracer)
+        await send_chunk(
+            context,
+            ch_out,
+            result,
+            0,
+            tracer=tracer,
+            reservation_context=send_context,
+        )
 
     await ch_out.drain(context)
 
@@ -949,6 +991,8 @@ class ChunkSampler:
     ch_in_chunk_count: int
     cardinality_estimator: CardinalityEstimator | None = None
     cardinality_columns: tuple[int, ...] = ()
+    quent_state: ActorBoundQuentIRExecutionState | None = None
+    """State of the sampling Actor, which owns the buffered sample."""
 
     async def sample_channel(
         self,
@@ -983,7 +1027,13 @@ class ChunkSampler:
             chunk = TableChunk.from_message(msg, br=self.context.br())
             sampled_bytes += chunk.data_alloc_size()
             sampled_rows += chunk.shape[0]
-            await ch_out.send(self.context, Message(msg.sequence_number, chunk))
+            await ch_out.send(
+                self.context,
+                Message(msg.sequence_number, chunk),
+                reservation_context=reservation_context(
+                    self.quent_state, ReservationSite.CHANNEL_SEND
+                ),
+            )
         await ch_out.drain(self.context)
         return exhausted, sampled_bytes, sampled_rows
 
@@ -1003,7 +1053,10 @@ class ChunkSampler:
         -------
         ChunkStore containing the chunks from the channel.
         """
-        chunks = ChunkStore(self.context)
+        chunks = ChunkStore(
+            self.context,
+            reservation_context(self.quent_state, ReservationSite.CHUNK_STORE_INSERT),
+        )
         while (msg := await ch_in.recv(self.context)) is not None:
             chunk = TableChunk.from_message(msg, br=self.context.br())
             chunks.insert(Message(msg.sequence_number, chunk))
@@ -1112,6 +1165,7 @@ async def _sample_chunks(
     cardinality_estimator: CardinalityEstimator | None = None,
     cardinality_columns: Sequence[int] = (),
     reservation_context: ReservationContext | None = None,
+    quent_state: ActorBoundQuentIRExecutionState | None = None,
 ) -> TableSizeStats:
     """
     Sample chunks from a channel and extrapolate to a per-rank size estimate.
@@ -1134,6 +1188,8 @@ async def _sample_chunks(
         all columns.
     reservation_context
         Optional reservation telemetry context for cardinality estimation.
+    quent_state
+        State of the sampling Actor, which owns the buffered sample.
 
     Returns
     -------
@@ -1146,6 +1202,7 @@ async def _sample_chunks(
         ch_in_chunk_count=local_count,
         cardinality_estimator=cardinality_estimator,
         cardinality_columns=tuple(cardinality_columns),
+        quent_state=quent_state,
     ).sample(reservation_context=reservation_context)
 
 
@@ -1155,6 +1212,8 @@ async def replay_buffered_channel(
     ch_in: Channel[TableChunk],
     buffered_chunks: ChunkStore,
     metadata: ChannelMetadata,
+    *,
+    reservation_context: ReservationContext,
 ) -> None:
     """
     Replay a buffered input channel into an output channel.
@@ -1172,6 +1231,9 @@ async def replay_buffered_channel(
         coroutine exits, including on cancellation or error.
     metadata
         The metadata to send to the output channel.
+    reservation_context
+        Attribution token of the replaying Actor, which owns the messages
+        buffered in ``ch_out``.
     """
     try:
         async with shutdown_on_error(
@@ -1181,9 +1243,11 @@ async def replay_buffered_channel(
         ):
             await send_metadata(ch_out, context, metadata)
             for buffered in buffered_chunks:
-                await ch_out.send(context, buffered)
+                await ch_out.send(
+                    context, buffered, reservation_context=reservation_context
+                )
             while (msg := await ch_in.recv(context)) is not None:
-                await ch_out.send(context, msg)
+                await ch_out.send(context, msg, reservation_context=reservation_context)
             await ch_out.drain(context)
     finally:
         buffered_chunks.clear()

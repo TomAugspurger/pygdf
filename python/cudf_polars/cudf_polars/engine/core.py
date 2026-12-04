@@ -37,13 +37,17 @@ from cudf_polars.dsl.utils.io import (
     prefetch_parquet_file_metadata_for_ir,
 )
 from cudf_polars.quent._plan import build_quent_operator_map, emit_plan
+from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.streaming.actor_graph.collectives import (
     ReserveOpIDs,
     collective_id_scope,
 )
 from cudf_polars.streaming.actor_graph.collectives.common import reserve_op_id
 from cudf_polars.streaming.actor_graph.core import generate_network
-from cudf_polars.streaming.actor_graph.utils import empty_table_chunk
+from cudf_polars.streaming.actor_graph.utils import (
+    empty_table_chunk,
+    reservation_context,
+)
 from cudf_polars.streaming.base import StatsCollector
 from cudf_polars.streaming.parallel import lower_ir_graph_with_node_map
 from cudf_polars.streaming.statistics import collect_statistics
@@ -727,12 +731,27 @@ def execute_ir_on_rank(
             raise
 
     messages = output.release()
-    chunks = [
-        TableChunk.from_message(msg, br=ctx.br()).make_available_and_spill(
-            ctx.br(), allow_overbooking=True
+    root_operator_id = (
+        quent_operator_map.get(ir) if quent_operator_map is not None else None
+    )
+    with (
+        quent_query_worker_state.runtime.root_actor(
+            quent_query_worker_state, root_operator_id
         )
-        for msg in messages
-    ]
+        if quent_query_worker_state is not None and root_operator_id is not None
+        else contextlib.nullcontext()
+    ) as root_actor_state:
+        materialize_context = reservation_context(
+            root_actor_state, ReservationSite.RESULT_MATERIALIZE
+        )
+        chunks = [
+            TableChunk.from_message(msg, br=ctx.br()).make_available_and_spill(
+                ctx.br(),
+                allow_overbooking=True,
+                reservation_context=materialize_context,
+            )
+            for msg in messages
+        ]
     if chunks:
         dfs = [
             DataFrame.from_table(

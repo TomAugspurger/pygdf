@@ -184,6 +184,7 @@ async def _send_chunk(
     chunk: TableChunk,
     sequence_number: int,
     reservation_context: ReservationContext,
+    send_context: ReservationContext,
 ) -> int:
     """Make ``chunk`` available, send it, and return the next sequence number."""
     chunk, _ = await make_table_chunks_available_or_wait(
@@ -193,7 +194,9 @@ async def _send_chunk(
         net_memory_delta=0,
         reservation_context=reservation_context,
     )
-    await ch_out.send(context, Message(sequence_number, chunk))
+    await ch_out.send(
+        context, Message(sequence_number, chunk), reservation_context=send_context
+    )
     return sequence_number + 1
 
 
@@ -226,6 +229,9 @@ async def _passthrough_union(
         meta.duplicated and not duplicated and comm.rank != 0 for meta in metadata
     )
 
+    send_context = reservation_context(
+        ir_context.actor_bound_quent_ir_execution_state, ReservationSite.CHANNEL_SEND
+    )
     seq_num_offset = 0
     for ch_in, drop in zip(chs_in, suppress, strict=True):
         num_ch_chunks = 0
@@ -248,7 +254,11 @@ async def _passthrough_union(
                         ReservationSite.DATA_FORWARD,
                     ),
                 )
-            await ch_out.send(context, Message(sequence_number, out_chunk))
+            await ch_out.send(
+                context,
+                Message(sequence_number, out_chunk),
+                reservation_context=send_context,
+            )
             num_ch_chunks += 1
         seq_num_offset += num_ch_chunks
 
@@ -276,7 +286,12 @@ async def _exchange_child(
     # which keeps the set of peers independent of the routing plan.
     peers = [r for r in range(comm.nranks) if r != rank]
     async with SparseAlltoall(
-        context, comm, collective_id, srcs=peers, dsts=peers
+        context,
+        comm,
+        collective_id,
+        srcs=peers,
+        dsts=peers,
+        reservation_context=reservation_context,
     ) as exchange:
         index = 0
         while (msg := await ch_in.recv(context)) is not None:
@@ -331,6 +346,10 @@ async def _ordered_union(
         quent_state, ReservationSite.DATA_EXCHANGE
     )
     emit_attributes = reservation_context(quent_state, ReservationSite.DATA_EMIT)
+    send_attributes = reservation_context(quent_state, ReservationSite.CHANNEL_SEND)
+    store_attributes = reservation_context(
+        quent_state, ReservationSite.CHUNK_STORE_INSERT
+    )
     nchildren = len(chs_in)
     if len(collective_ids) != nchildren:
         raise RuntimeError(
@@ -376,7 +395,7 @@ async def _ordered_union(
 
     async def read_and_exchange() -> None:
         for child, (ch_in, meta) in enumerate(zip(chs_in, metadata, strict=True)):
-            owned = [ChunkStore(context) for _ in range(comm.nranks)]
+            owned = [ChunkStore(context, store_attributes) for _ in range(comm.nranks)]
             buffers.extend(owned)
             await _exchange_child(
                 context,
@@ -403,6 +422,7 @@ async def _ordered_union(
                         TableChunk.from_message(msg, br=context.br()),
                         sequence_number,
                         emit_attributes,
+                        send_attributes,
                     )
 
     try:

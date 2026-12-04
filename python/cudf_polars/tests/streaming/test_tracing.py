@@ -15,6 +15,7 @@ import polars as pl
 
 from cudf_streaming.table_chunk import TableChunk
 from rapidsmpf.memory.buffer import MemoryType
+from rapidsmpf.memory.reservation_events import ReservationContext
 from rapidsmpf.streaming.chunks.arbitrary import ArbitraryChunk
 from rapidsmpf.streaming.core.message import Message
 
@@ -80,7 +81,16 @@ def test_send_chunk_traces_and_sends_message(
     async def send_and_recv():
         async with asyncio.TaskGroup() as tg:
             recv_task = tg.create_task(ch_out.recv(context))
-            tg.create_task(send_chunk(context, ch_out, chunk, 11, tracer=tracer))
+            tg.create_task(
+                send_chunk(
+                    context,
+                    ch_out,
+                    chunk,
+                    11,
+                    tracer=tracer,
+                    reservation_context=ReservationContext(),
+                )
+            )
         return recv_task.result()
 
     msg = asyncio.run(send_and_recv())
@@ -96,7 +106,9 @@ def test_send_chunk_traces_and_sends_message(
 def test_lineariser_backpressures_each_producer(spmd_engine: SPMDEngine) -> None:
     context = spmd_engine.context
     ch_out = context.create_channel()
-    lineariser = Lineariser(context, ch_out, num_producers=2)
+    lineariser = Lineariser(
+        context, ch_out, num_producers=2, reservation_context=ReservationContext()
+    )
     produced: list[list[int]] = [[], []]
     output: list[int] = []
 

@@ -38,6 +38,9 @@ __all__ = [
     "WorkerResources",
 ]
 
+# Memory tiers from fastest to slowest; spills move data down this order.
+_SPILL_TIER_ORDER = ("device", "pinned_host", "host", "disk")
+
 
 class _ProcessorRegistry:
     """Map Python executor threads to generated Processor handles."""
@@ -138,6 +141,7 @@ class WorkerResources:
     filesystem_id: uuid.UUID
     disk_to_device_channel_id: uuid.UUID
     link_channel_ids: dict[int, uuid.UUID]
+    spill_channel_ids: dict[tuple[str, str], uuid.UUID]
 
     @classmethod
     def build(
@@ -156,6 +160,9 @@ class WorkerResources:
             for name, memory_type in memory_types.items()
             if buffer_resource.is_reservable(memory_type)
         }
+        spill_tiers = [
+            name for name in _SPILL_TIER_ORDER if name in available_memory_types
+        ]
 
         return cls(
             engine_id=engine_id,
@@ -180,6 +187,11 @@ class WorkerResources:
                 target_rank: uuid.uuid5(namespace, f"channel:{target_rank}")
                 for target_rank in range(nranks)
                 if target_rank != rank
+            },
+            spill_channel_ids={
+                (source, target): uuid.uuid5(namespace, f"spill:{source}->{target}")
+                for i, source in enumerate(spill_tiers)
+                for target in spill_tiers[i + 1 :]
             },
         )
 
@@ -214,6 +226,14 @@ class WorkerResources:
             source=self.filesystem_id,
             target=self.device_memory_id,
         )
+        for (source, target), channel_id in self.spill_channel_ids.items():
+            context.data_channel_observer().handle(channel_id).declared(
+                instance_name=f"{self.instance_suffix} {source} -> {target} spill",
+                channel_type="spill",
+                worker=self.worker_id,
+                source=self.reservable_memory_ids[source],
+                target=self.reservable_memory_ids[target],
+            )
         for target_rank, channel_id in self.link_channel_ids.items():
             context.data_channel_observer().handle(
                 channel_id

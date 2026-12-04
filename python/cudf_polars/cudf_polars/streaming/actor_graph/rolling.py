@@ -251,6 +251,10 @@ class RollingManager[BufferedChunkT: BufferedChunk]:
                         result,
                         output_sequence_number,
                         tracer=tracer,
+                        reservation_context=reservation_context(
+                            self.ir_context.actor_bound_quent_ir_execution_state,
+                            ReservationSite.CHANNEL_SEND,
+                        ),
                     )
                     output_sequence_number += 1
                 else:
@@ -279,6 +283,10 @@ class RollingManager[BufferedChunkT: BufferedChunk]:
                         result,
                         output_sequence_number,
                         tracer=tracer,
+                        reservation_context=reservation_context(
+                            self.ir_context.actor_bound_quent_ir_execution_state,
+                            ReservationSite.CHANNEL_SEND,
+                        ),
                     )
                     output_sequence_number += 1
                 if future:

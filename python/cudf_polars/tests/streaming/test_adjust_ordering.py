@@ -19,6 +19,7 @@ from cudf_streaming.channel_metadata import (
 from cudf_streaming.partition_utils import unpack_and_concat
 from cudf_streaming.table_chunk import TableChunk
 from rapidsmpf.memory.buffer import MemoryType
+from rapidsmpf.memory.reservation_events import ReservationContext
 from rapidsmpf.streaming.core.message import Message
 
 from cudf_polars.containers import DataFrame, DataType
@@ -757,7 +758,7 @@ def test_send_remote_partition_spilled_single_piece(
     spilled = chunk.copy(reservation)
     del df, chunk
     assert not TableChunk.is_available(spilled)
-    store = ChunkStore(context)
+    store = ChunkStore(context, ReservationContext())
     store.insert(Message(0, spilled))
     exchange = _RecordingExchange()
 

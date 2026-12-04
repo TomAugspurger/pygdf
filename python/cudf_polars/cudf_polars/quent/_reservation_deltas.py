@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
     import cudf_polars_quent as quent_bindings
 
-    from rapidsmpf.memory.buffer_resource import ReservationEventBatch
+    from rapidsmpf.memory.buffer_resource import MemoryEventBatch
     from rapidsmpf.memory.reservation_events import ReservationContext
 
     from cudf_polars.quent._reservation_sites import ReservationSite
@@ -76,6 +76,12 @@ class ReservationDeltaIngestor:
     reservations are created and, eventually, released. This class
     aggregates these deltas into totals (grouped by reservation context and memory
     type) that can be forwarded to Quent for analysis.
+
+    Token attribution outlives the Actor that created it: spilled data can
+    outlive its owner, so :meth:`resolve` keeps working after :meth:`retire`
+    until the worker runtime closes. Reservation deltas for retired tokens are
+    ignored, so a late reservation cannot reopen occupancy for an exited Actor
+    and a late release cannot look like an underflow.
     """
 
     def __init__(
@@ -93,6 +99,8 @@ class ReservationDeltaIngestor:
         }
         self._creator = ReservationContextCreator()
         self._attribution: dict[ReservationContext, tuple[uuid.UUID, str]] = {}
+        self._retired: set[ReservationContext] = set()
+        self._retired_delta_count = 0
         # Thread safety: this ReservationDeltaIngestor is shared by all
         # actors on this worker. Because actors run concurrently, and because
         # the events buffered in rapidsmpf are Context-global, we need to
@@ -121,10 +129,10 @@ class ReservationDeltaIngestor:
         with self._attribution_lock:
             return self._attribution.get(token)
 
-    def ingest(self, batch: ReservationEventBatch) -> None:
-        """Ingest a batch; malformed telemetry remains non-fatal."""
-        self._dropped_event_count += batch.dropped_event_count
-        for index, event in enumerate(batch.events):
+    def ingest(self, batch: MemoryEventBatch) -> None:
+        """Ingest a batch's reservation events; malformed telemetry is non-fatal."""
+        self._dropped_event_count += batch.dropped_reservation_event_count
+        for index, event in enumerate(batch.reservation_events):
             try:
                 self._ingest_one(
                     event.timestamp_ns,
@@ -179,6 +187,17 @@ class ReservationDeltaIngestor:
         memory_type: int,
         delta: int,
     ) -> None:
+        if token in self._retired:
+            self._retired_delta_count += 1
+            logger.debug(
+                "Ignoring reservation delta for retired token. token=%s, "
+                "memory_type=%d, delta=%d, ignored=%d",
+                token,
+                memory_type,
+                delta,
+                self._retired_delta_count,
+            )
+            return
         reservation_total = self._validate(token, memory_type, delta)
         if reservation_total is None:  # pragma: no cover
             return
@@ -211,6 +230,11 @@ class ReservationDeltaIngestor:
         """Return the cumulative number of dropped reservation events."""
         return self._dropped_event_count
 
+    @property
+    def retired_delta_count(self) -> int:
+        """Return the number of reservation deltas ignored for retired tokens."""
+        return self._retired_delta_count
+
     def _release(self, key: tuple[ReservationContext, int], timestamp: int) -> None:
         handle = self._handles.pop(key)
         self._balances.pop(key, None)
@@ -220,14 +244,12 @@ class ReservationDeltaIngestor:
             logger.exception("Failed to release reservation occupancy %s", key)
 
     def retire(self, tokens: Iterable[ReservationContext], timestamp: int) -> None:
-        """End occupancies and discard all attribution for Actor-owned tokens."""
+        """End occupancies for Actor-owned tokens and ignore their later deltas."""
         tokens = frozenset(tokens)
         keys = [key for key in self._handles if key[0] in tokens]
         for key in keys:
             self._release(key, timestamp)
-        with self._attribution_lock:
-            for token in tokens:
-                self._attribution.pop(token, None)
+        self._retired.update(tokens)
 
     def close(self) -> None:
         """End all aggregate occupancy traces at worker-runtime shutdown."""
@@ -239,6 +261,9 @@ class ReservationDeltaIngestor:
             # when they reach 0. But we'll clear it out again just in case.
             self._release(key, timestamp)
         self._balances.clear()
+        self._retired.clear()
+        with self._attribution_lock:
+            self._attribution.clear()
 
 
 __all__ = ["ReservationDeltaIngestor"]

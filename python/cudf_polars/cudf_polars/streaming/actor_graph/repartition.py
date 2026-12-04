@@ -144,7 +144,17 @@ async def concatenate_node(
                 )
             del result_table
 
-            await send_chunk(context, ch_out, output_chunk, 0, tracer=tracer)
+            await send_chunk(
+                context,
+                ch_out,
+                output_chunk,
+                0,
+                tracer=tracer,
+                reservation_context=reservation_context(
+                    ir_context.actor_bound_quent_ir_execution_state,
+                    ReservationSite.CHANNEL_SEND,
+                ),
+            )
         else:
             metadata = ChannelMetadata(local_count=1, duplicated=output_duplicated)
             await send_metadata(ch_out, context, metadata)
@@ -192,7 +202,17 @@ async def concatenate_node(
                             br=context.br(),
                         )
                         del df, chunks, available
-                await send_chunk(context, ch_out, merged_chunk, 0, tracer=tracer)
+                await send_chunk(
+                    context,
+                    ch_out,
+                    merged_chunk,
+                    0,
+                    tracer=tracer,
+                    reservation_context=reservation_context(
+                        ir_context.actor_bound_quent_ir_execution_state,
+                        ReservationSite.CHANNEL_SEND,
+                    ),
+                )
 
         await ch_out.drain(context)
 

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
 from rapidsmpf.memory.buffer import MemoryType
-from rapidsmpf.memory.buffer_resource import ReservationEvent, ReservationEventBatch
+from rapidsmpf.memory.buffer_resource import MemoryEventBatch, ReservationEvent
 
 from cudf_polars.quent._reservation_deltas import ReservationDeltaIngestor
 from cudf_polars.quent._reservation_sites import ReservationSite
@@ -22,9 +22,9 @@ if TYPE_CHECKING:
 
 def _batch(
     *deltas: tuple[int, ReservationContext, int], dropped_event_count: int = 0
-) -> ReservationEventBatch:
-    return ReservationEventBatch(
-        events=[
+) -> MemoryEventBatch:
+    return MemoryEventBatch(
+        reservation_events=[
             ReservationEvent(
                 timestamp_ns=timestamp_ns,
                 reservation_context=reservation_context,
@@ -33,7 +33,7 @@ def _batch(
             )
             for timestamp_ns, reservation_context, byte_delta in deltas
         ],
-        dropped_event_count=dropped_event_count,
+        dropped_reservation_event_count=dropped_event_count,
     )
 
 
@@ -100,10 +100,33 @@ def test_retire_force_releases_and_ignores_late_release(
     ingestor.retire((token,), 101)
 
     handle.released_at.assert_called_once_with(101)
-    assert ingestor.resolve(token) is None
+    assert ingestor.resolve(token) == (actor, "evaluate.main")
 
     with caplog.at_level(logging.WARNING):
         ingestor.ingest(_batch((102, token, -8)))
 
-    assert "Unknown reservation context token" in caplog.text
+    assert caplog.text == ""
+    assert ingestor.retired_delta_count == 1
     context.reservation_occupancy_observer.return_value.handle.assert_called_once()
+
+
+def test_late_reservation_does_not_reopen_retired_occupancy() -> None:
+    ingestor, handle, context = _ingestor()
+    token = ingestor.token(uuid.uuid4(), ReservationSite.EVALUATE_MAIN)
+    ingestor.retire((token,), 100)
+
+    ingestor.ingest(_batch((101, token, 8), (102, token, -8)))
+
+    context.reservation_occupancy_observer.return_value.handle.assert_not_called()
+    handle.held_at.assert_not_called()
+    assert ingestor.retired_delta_count == 2
+
+
+def test_close_discards_attribution() -> None:
+    ingestor, _, _ = _ingestor()
+    token = ingestor.token(uuid.uuid4(), ReservationSite.EVALUATE_MAIN)
+    ingestor.retire((token,), 100)
+
+    ingestor.close()
+
+    assert ingestor.resolve(token) is None

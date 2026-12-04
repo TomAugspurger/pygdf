@@ -668,6 +668,9 @@ async def _global_shuffle(
     _ensure_pointwise_keys(keys_to_hash)
     columns_to_hash = _key_column_indices(keys_to_hash, input_schema)
     metadata_in = await recv_metadata(ch_in, context)
+    send_context = reservation_context(
+        ir_context.actor_bound_quent_ir_execution_state, ReservationSite.CHANNEL_SEND
+    )
 
     # Check if we can skip the shuffle (already partitioned correctly)
     if columns_to_hash is not None and _is_already_partitioned(
@@ -676,7 +679,7 @@ async def _global_shuffle(
         # Forward metadata and data unchanged
         await send_metadata(ch_out, context, metadata_in)
         while (msg := await ch_in.recv(context)) is not None:
-            await ch_out.send(context, msg)
+            await ch_out.send(context, msg, reservation_context=send_context)
         await ch_out.drain(context)
         return
 
@@ -744,6 +747,7 @@ async def _global_shuffle(
                         br=context.br(),
                     ),
                 ),
+                reservation_context=send_context,
             )
 
     await ch_out.drain(context)

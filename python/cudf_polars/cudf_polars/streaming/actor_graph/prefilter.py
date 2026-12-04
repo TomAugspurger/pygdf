@@ -17,9 +17,11 @@ from rapidsmpf.memory.memory_reservation import opaque_memory_usage
 from rapidsmpf.streaming.core.memory_reserve_or_wait import reserve_memory
 from rapidsmpf.streaming.core.message import Message
 
+from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.streaming.actor_graph.utils import (
     ChunkStore,
     recv_metadata,
+    reservation_context as site_reservation_context,
     send_metadata,
     shutdown_channels_on_error,
 )
@@ -40,6 +42,7 @@ if TYPE_CHECKING:
 
     from cudf_polars.containers import DataType
     from cudf_polars.dsl.expr import NamedExpr
+    from cudf_polars.quent._context import ActorBoundQuentIRExecutionState
     from cudf_polars.streaming.actor_graph.utils import TableSizeStats
     from cudf_polars.streaming.filter_hint import (
         JoinSide,
@@ -181,14 +184,20 @@ async def buffer_and_project_keys(
     indices: Iterable[int],
     *,
     reservation_context: ReservationContext,
+    quent_state: ActorBoundQuentIRExecutionState | None,
 ) -> None:
     """
     Project owning key chunks while spill-buffering an input for replay.
 
     The key channel is produced in full before replay begins. Its consumer must
-    therefore run concurrently with this coroutine.
+    therefore run concurrently with this coroutine. ``quent_state`` is the
+    state of the Actor that owns the buffered and sent chunks.
     """
-    chunks = ChunkStore(context)
+    send_context = site_reservation_context(quent_state, ReservationSite.CHANNEL_SEND)
+    chunks = ChunkStore(
+        context,
+        site_reservation_context(quent_state, ReservationSite.CHUNK_STORE_INSERT),
+    )
     try:
         async with shutdown_channels_on_error(context, ch_in, ch_keys, ch_replay):
             metadata = await recv_metadata(ch_in, context)
@@ -211,11 +220,15 @@ async def buffer_and_project_keys(
                     context, chunk, indices, reservation_context=reservation_context
                 )
                 chunks.insert(Message(sequence_number, chunk))
-                await ch_keys.send(context, Message(sequence_number, key_chunk))
+                await ch_keys.send(
+                    context,
+                    Message(sequence_number, key_chunk),
+                    reservation_context=send_context,
+                )
 
             await ch_keys.drain(context)
             for msg in chunks:
-                await ch_replay.send(context, msg)
+                await ch_replay.send(context, msg, reservation_context=send_context)
             await ch_replay.drain(context)
     finally:
         chunks.clear()
@@ -227,8 +240,11 @@ async def count_rows_passthrough(
     ch_out: Channel[TableChunk],
     prefilter_statistics: RuntimePrefilterStatistics,
     row_count_key: Literal["input_rows", "output_rows"],
+    *,
+    quent_state: ActorBoundQuentIRExecutionState | None,
 ) -> None:
     """Forward a table-chunk channel while recording its row count."""
+    send_context = site_reservation_context(quent_state, ReservationSite.CHANNEL_SEND)
     async with shutdown_channels_on_error(context, ch_in, ch_out):
         metadata = await recv_metadata(ch_in, context)
         await send_metadata(ch_out, context, metadata)
@@ -236,7 +252,11 @@ async def count_rows_passthrough(
         while (msg := await ch_in.recv(context)) is not None:
             chunk = TableChunk.from_message(msg, br=context.br())
             row_count += chunk.shape[0]
-            await ch_out.send(context, Message(msg.sequence_number, chunk))
+            await ch_out.send(
+                context,
+                Message(msg.sequence_number, chunk),
+                reservation_context=send_context,
+            )
         if row_count_key == "input_rows":
             prefilter_statistics.input_rows = row_count
         else:
@@ -245,10 +265,20 @@ async def count_rows_passthrough(
 
 
 class PrefilterExecution:
-    """Channels and actor tasks used to apply one or more prefilters."""
+    """
+    Channels and actor tasks used to apply one or more prefilters.
 
-    def __init__(self, context: Context) -> None:
+    ``quent_state`` is the state of the Actor that owns data buffered by
+    these tasks.
+    """
+
+    def __init__(
+        self,
+        context: Context,
+        quent_state: ActorBoundQuentIRExecutionState | None,
+    ) -> None:
         self.context = context
+        self.quent_state = quent_state
         self.tasks: list[Coroutine[Any, Any, None]] = []
         self.channels: list[Channel[Any]] = []
 
@@ -269,10 +299,11 @@ class JoinPrefilterExecution(PrefilterExecution):
         context: Context,
         ch_left: Channel[TableChunk],
         ch_right: Channel[TableChunk],
+        quent_state: ActorBoundQuentIRExecutionState | None,
         *,
         reservation_context: ReservationContext,
     ) -> None:
-        super().__init__(context)
+        super().__init__(context, quent_state)
         self.source_inputs = {"left": ch_left, "right": ch_right}
         self.join_inputs = dict(self.source_inputs)
         self.reservation_context = reservation_context
@@ -297,6 +328,7 @@ class JoinPrefilterExecution(PrefilterExecution):
                 ch_replay,
                 indices,
                 reservation_context=self.reservation_context,
+                quent_state=self.quent_state,
             )
         )
         self.channels.extend((ch_keys, ch_replay))
@@ -370,6 +402,7 @@ def add_bloom_prefilter(
                 ch_counted_input,
                 prefilter_statistics,
                 "input_rows",
+                quent_state=execution.quent_state,
             )
         )
         execution.add_task(
@@ -379,6 +412,7 @@ def add_bloom_prefilter(
                 ch_filtered,
                 prefilter_statistics,
                 "output_rows",
+                quent_state=execution.quent_state,
             )
         )
         ch_apply_input = ch_counted_input

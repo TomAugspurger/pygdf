@@ -283,7 +283,13 @@ async def extract_orderscheme_partitioning(
     # Collect the first and last row from each non-empty sorted chunk.
     key_indices = [key.column_index for key in order_keys]
     endpoint_rows: list[plc.Table] = []
-    chunks = ChunkStore(context)
+    chunks = ChunkStore(
+        context,
+        reservation_context(
+            ir_context.actor_bound_quent_ir_execution_state,
+            ReservationSite.CHUNK_STORE_INSERT,
+        ),
+    )
     stream = ir_context.get_cuda_stream()
     row_indices = plc.Column.from_iterable_of_py(
         [0, -1],
@@ -436,12 +442,15 @@ async def ensure_ordering_metadata(
             buffered_chunks = result.chunks
 
     await send_metadata(ch_out, context, metadata)
+    send_context = reservation_context(
+        ir_context.actor_bound_quent_ir_execution_state, ReservationSite.CHANNEL_SEND
+    )
     if buffered_chunks is None:
         while (msg := await ch_in.recv(context)) is not None:
-            await ch_out.send(context, msg)
+            await ch_out.send(context, msg, reservation_context=send_context)
     else:
         for msg in buffered_chunks:
-            await ch_out.send(context, msg)
+            await ch_out.send(context, msg, reservation_context=send_context)
     await ch_out.drain(context)
 
 
@@ -854,6 +863,10 @@ class _OutputPartitionBuffer:
                         self.pending,
                         piece_pid,
                         _copy_to_owned_chunk(piece, stream, self.context.br()),
+                        reservation_context(
+                            self.ir_context.actor_bound_quent_ir_execution_state,
+                            ReservationSite.CHUNK_STORE_INSERT,
+                        ),
                     )
             del chunk, table, piece
         return self.pending.pop(pid, None)
@@ -883,9 +896,10 @@ def _store_chunk(
     stores: dict[int, ChunkStore],
     pid: int,
     chunk: TableChunk,
+    store_context: ReservationContext,
 ) -> None:
     if pid not in stores:
-        stores[pid] = ChunkStore(context)
+        stores[pid] = ChunkStore(context, store_context)
     stores[pid].insert(Message(pid, chunk))
 
 
@@ -965,7 +979,14 @@ async def _emit_partition(
         ir_context,
         chunks,
     )
-    await ch_out.send(context, Message(pid, chunk))
+    await ch_out.send(
+        context,
+        Message(pid, chunk),
+        reservation_context=reservation_context(
+            ir_context.actor_bound_quent_ir_execution_state,
+            ReservationSite.CHANNEL_SEND,
+        ),
+    )
 
 
 async def _adjust_ordering_impl(
@@ -1028,6 +1049,10 @@ async def _adjust_ordering_impl(
             collective_id,
             srcs=plan.remote_sources,
             dsts=plan.remote_destinations,
+            reservation_context=reservation_context(
+                ir_context.actor_bound_quent_ir_execution_state,
+                ReservationSite.ORDERING_EXCHANGE,
+            ),
         )
         if plan.remote_sources or plan.remote_destinations
         else nullcontext()
@@ -1080,7 +1105,16 @@ async def _adjust_ordering_impl(
                         ),
                     )
                     if chunk.table_view().num_rows() > 0:
-                        _store_chunk(context, remote_pieces, pid, chunk)
+                        _store_chunk(
+                            context,
+                            remote_pieces,
+                            pid,
+                            chunk,
+                            reservation_context(
+                                ir_context.actor_bound_quent_ir_execution_state,
+                                ReservationSite.CHUNK_STORE_INSERT,
+                            ),
+                        )
                 pieces_by_source[source_rank] = remote_pieces
 
     # Collect and emit the remaining output partitions for this rank.
@@ -1107,7 +1141,14 @@ async def _adjust_ordering_impl(
             ir_context,
             chunks,
         )
-        await ch_out.send(context, Message(pid, partition))
+        await ch_out.send(
+            context,
+            Message(pid, partition),
+            reservation_context=reservation_context(
+                ir_context.actor_bound_quent_ir_execution_state,
+                ReservationSite.CHANNEL_SEND,
+            ),
+        )
     await buffer.assert_input_drained()
     await ch_out.drain(context)
 

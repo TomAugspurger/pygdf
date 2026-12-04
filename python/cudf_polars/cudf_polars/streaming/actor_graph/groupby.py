@@ -348,7 +348,17 @@ async def _tree_reduce(
         aggregated = await evaluate_chunk(
             context, aggregated, decomposed.select_ir, ir_context=ir_context
         )
-    await send_chunk(context, ch_out, aggregated, 0, tracer=tracer)
+    await send_chunk(
+        context,
+        ch_out,
+        aggregated,
+        0,
+        tracer=tracer,
+        reservation_context=reservation_context(
+            ir_context.actor_bound_quent_ir_execution_state,
+            ReservationSite.CHANNEL_SEND,
+        ),
+    )
 
     await ch_out.drain(context)
 
@@ -471,7 +481,15 @@ async def _shuffle_reduce(
                 ir_context=ir_context,
             )
             await send_chunk(
-                context, ch_out, partition_chunk, partition_id, tracer=tracer
+                context,
+                ch_out,
+                partition_chunk,
+                partition_id,
+                tracer=tracer,
+                reservation_context=reservation_context(
+                    ir_context.actor_bound_quent_ir_execution_state,
+                    ReservationSite.CHANNEL_SEND,
+                ),
             )
 
     await ch_out.drain(context)
@@ -685,6 +703,10 @@ class _OrderedGroupCursor:
             chunk,
             self.sequence_number,
             tracer=groupby.tracer,
+            reservation_context=reservation_context(
+                groupby.ir_context.actor_bound_quent_ir_execution_state,
+                ReservationSite.CHANNEL_SEND,
+            ),
         )
         self.sequence_number += 1
 

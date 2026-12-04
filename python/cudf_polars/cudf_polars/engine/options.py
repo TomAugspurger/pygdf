@@ -169,10 +169,11 @@ class StreamingOptions:
         Env: ``RAPIDSMPF_ALLOW_OVERBOOKING_BY_DEFAULT``.
         Default: ``True``.
         Category: rapidsmpf.
-    max_reservation_events
-        Maximum reservation-event records retained between drains while
-        recording. Additional events are dropped and counted.
-        Env: ``RAPIDSMPF_MAX_RESERVATION_EVENTS``.
+    max_memory_events
+        Maximum reservation events, and separately spill events, retained
+        between drains while recording. Additional events are dropped and
+        counted.
+        Env: ``RAPIDSMPF_MAX_MEMORY_EVENTS``.
         Default: ``1000000``.
         Category: rapidsmpf.
     pinned_memory
@@ -393,8 +394,8 @@ class StreamingOptions:
     allow_overbooking_by_default: bool | Unspecified = _opt(
         "rapidsmpf", "RAPIDSMPF_ALLOW_OVERBOOKING_BY_DEFAULT", parse_boolean
     )
-    max_reservation_events: int | Unspecified = _opt(
-        "rapidsmpf", "RAPIDSMPF_MAX_RESERVATION_EVENTS", int
+    max_memory_events: int | Unspecified = _opt(
+        "rapidsmpf", "RAPIDSMPF_MAX_MEMORY_EVENTS", int
     )
     pinned_memory: bool | Unspecified = _opt(
         "rapidsmpf", "RAPIDSMPF_PINNED_MEMORY", parse_boolean
@@ -730,13 +731,14 @@ class StreamingOptions:
                 Env: RAPIDSMPF_ALLOW_OVERBOOKING_BY_DEFAULT. Built-in default: true."""),
         )
         g.add_argument(
-            "--max-reservation-events",
-            dest="max_reservation_events",
+            "--max-memory-events",
+            dest="max_memory_events",
             default=None,
             type=int,
             help=textwrap.dedent("""\
-                Maximum reservation-event records retained between drains.
-                Env: RAPIDSMPF_MAX_RESERVATION_EVENTS. Built-in default: 1000000."""),
+                Maximum reservation events, and separately spill events, retained
+                between drains.
+                Env: RAPIDSMPF_MAX_MEMORY_EVENTS. Built-in default: 1000000."""),
         )
         g.add_argument(
             "--pinned-memory",
