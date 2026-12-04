@@ -18,7 +18,10 @@ use quent_ui::{
 };
 use uuid::Uuid;
 
-use super::{CudfPolarsUiAnalyzer, byte_counter::ByteCounterReading};
+use super::{
+    CudfPolarsUiAnalyzer,
+    byte_counter::{ByteCounterReading, COUNTER_CAPACITY},
+};
 use crate::resource::{
     DATA_CHANNEL_RESOURCE_TYPE, DEVICE_MEMORY_RESOURCE_TYPE, EVALUATE_ENTITY_TYPE,
     PROCESSOR_RESOURCE_TYPE, SAMPLED_MEMORY_RESOURCE_TYPE,
@@ -29,14 +32,22 @@ impl CudfPolarsUiAnalyzer {
         let view = self.model.query_view(query_id)?;
         let query = view.query(query_id)?;
         let epoch = view.query_epoch(query_id)?;
-        let worker_ids: HashSet<_> = view.workers().map(|worker| worker.id()).collect();
+        let counters = self
+            .byte_counters_by_query
+            .get(&query_id)
+            .map_or(&[][..], Vec::as_slice);
+        let worker_ids: HashSet<_> = view
+            .workers()
+            .map(|worker| worker.id())
+            .chain(counters.iter().map(|counter| counter.worker_id))
+            .collect();
         let query_resource_group_ids: HashSet<_> = self
             .resource_groups
             .values()
             .filter(|group| worker_ids.contains(&group.parent_group_id))
             .map(|group| group.id)
             .collect();
-        let resources: HashMap<_, _> = self
+        let mut resources: HashMap<_, _> = self
             .resources
             .values()
             .filter(|resource| {
@@ -56,7 +67,7 @@ impl CudfPolarsUiAnalyzer {
             })
             .collect();
 
-        let resource_types = [
+        let mut resource_types: HashMap<_, _> = [
             (
                 PROCESSOR_RESOURCE_TYPE.to_owned(),
                 UiResourceTypeDecl {
@@ -114,6 +125,30 @@ impl CudfPolarsUiAnalyzer {
         ]
         .into_iter()
         .collect();
+        for counter in counters {
+            let type_name = counter.resource_type();
+            resource_types
+                .entry(type_name.clone())
+                .or_insert_with(|| UiResourceTypeDecl {
+                    name: type_name.clone(),
+                    capacities: vec![UiCapacityDecl {
+                        name: COUNTER_CAPACITY.to_owned(),
+                        // Reuse the absolute-byte formatter, not the bytes/s formatter.
+                        kind: CapacityKind::Occupancy,
+                        quantity: "bytes".to_owned(),
+                    }],
+                    display_order: vec![FsmTypeSelection::All],
+                });
+            resources.insert(
+                counter.id,
+                Resource {
+                    id: counter.id,
+                    instance_name: format!("{} (cumulative)", counter.stat_name),
+                    type_name,
+                    parent_group_id: counter.worker_id,
+                },
+            );
+        }
         let group_type = |name: &str, contains_resource_types: Vec<String>| ResourceGroupTypeDecl {
             name: name.to_owned(),
             display_order: vec![
@@ -182,6 +217,14 @@ impl CudfPolarsUiAnalyzer {
                         .map(|resource| ResourceTree::Resource(UiEntityRef::Resource(resource.id)))
                         .collect();
                     children.extend(
+                        counters
+                            .iter()
+                            .filter(|counter| counter.worker_id == worker_id)
+                            .map(|counter| {
+                                ResourceTree::Resource(UiEntityRef::Resource(counter.id))
+                            }),
+                    );
+                    children.extend(
                         self.resource_groups
                             .values()
                             .filter(|group| group.parent_group_id == worker_id)
@@ -244,17 +287,18 @@ impl CudfPolarsUiAnalyzer {
         .collect();
 
         let mut query_ui = query.to_ui()?;
-        if let Some(readings) = self.byte_counters_by_query.get(&query_id) {
+        if !counters.is_empty() {
             query_ui.custom_attributes.push(DynamicAttribute::list(
                 "rapidsmpf_byte_counters",
-                DynamicList::Struct(readings.iter().map(ByteCounterReading::to_ui).collect()),
+                DynamicList::Struct(counters.iter().map(ByteCounterReading::to_ui).collect()),
             ));
         }
         let entities = QueryEntities {
             engine: view.engine()?.to_ui()?,
             query: query_ui,
-            workers: view
-                .workers()
+            workers: worker_ids
+                .iter()
+                .filter_map(|&id| self.model.worker(id).ok())
                 .map(|worker| (worker.id(), worker.to_ui(epoch)))
                 .collect(),
             plans: view.plans().map(|plan| (plan.id(), plan.to_ui())).collect(),

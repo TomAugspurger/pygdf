@@ -19,7 +19,10 @@ use quent_ui::timeline::{
 };
 use uuid::Uuid;
 
-use super::CudfPolarsUiAnalyzer;
+use super::{
+    CudfPolarsUiAnalyzer,
+    byte_counter::{COUNTER_CAPACITY, COUNTER_TYPE_PREFIX, bin_counters},
+};
 use crate::{
     evaluate::EvaluateUsage,
     memory_sample::MemorySampleUsage,
@@ -37,8 +40,51 @@ impl CudfPolarsUiAnalyzer {
     ) -> AnalyzerResult<(quent_time::bin::BinnedSpanSec, UiResourceTimeline)> {
         let epoch = self.model.query_epoch(query_id)?;
         let config = request.config().try_into_binned_span(epoch)?;
-        let query_operator_ids = self.query_operator_ids(query_id)?;
         let engine_id = self.model.query_view(query_id)?.engine()?.id();
+        let counters = self
+            .byte_counters_by_query
+            .get(&query_id)
+            .map_or(&[][..], Vec::as_slice);
+        let counter_selection = match &request {
+            TimelineRequest::Resource(request) => counters
+                .iter()
+                .find(|counter| counter.id == request.resource_id)
+                .map(|counter| (counter.stat_name, counter.worker_id, Some(counter.id))),
+            TimelineRequest::ResourceGroup(request) => request
+                .resource_type_name
+                .strip_prefix(COUNTER_TYPE_PREFIX)
+                .filter(|name| {
+                    self.is_known_resource_group(request.resource_group_id, engine_id)
+                        && counters.iter().any(|counter| counter.stat_name == *name)
+                })
+                .map(|name| (name, request.resource_group_id, None)),
+        };
+        if let Some((name, group_id, stream_id)) = counter_selection {
+            let values = bin_counters(
+                config,
+                counters.iter().filter(|counter| {
+                    counter.stat_name == name
+                        && (group_id == engine_id || counter.worker_id == group_id)
+                        && stream_id.is_none_or(|id| counter.id == id)
+                }),
+            );
+            // Keep the requested grid for the server's timeline chunk cache.
+            // serde_json encodes NaN as null, which the chart renders as a gap.
+            let capacities_values = HashMap::from([(
+                COUNTER_CAPACITY.to_owned(),
+                values.into_iter().map(|v| v.unwrap_or(f64::NAN)).collect(),
+            )]);
+            let config = config.try_to_secs_relative(epoch)?;
+            return Ok((
+                config,
+                UiResourceTimeline::Binned(ResourceTimelineBinned {
+                    config,
+                    capacities_values,
+                    long_fsms: vec![],
+                }),
+            ));
+        }
+        let query_operator_ids = self.query_operator_ids(query_id)?;
 
         let (
             selected_resource_ids,

@@ -37,7 +37,7 @@ def test_samples_multiple_resources_on_one_thread(
     counter_sample_threads = []
     session = MagicMock()
     counter_observer = (
-        session.binding_context.rapids_mpf_byte_counter_observer.return_value
+        session.binding_context.rapids_mpf_alloc_device_bytes_observer.return_value
     )
     counter = counter_observer.handle.return_value
     worker_id, query_id = uuid.uuid4(), uuid.uuid4()
@@ -75,9 +75,7 @@ def test_samples_multiple_resources_on_one_thread(
     assert all(count >= 2 for count in read_counts)
     assert counter_sample_threads[0] is created_threads[0]
     assert counter_sample_threads[-1] is threading.current_thread()
-    counter.started.assert_called_once_with(
-        query=query_id, worker=worker_id, stat_name="alloc-device-bytes"
-    )
+    counter.started.assert_called_once_with(query=query_id, worker=worker_id)
     counter_observer.handle.assert_called_once_with()
     counter.stopped.assert_called_once_with()
 
@@ -96,7 +94,7 @@ def test_disabled_statistics_are_not_sampled() -> None:
         pass
 
     stats.copy.assert_not_called()
-    session.binding_context.rapids_mpf_byte_counter_observer.assert_not_called()
+    session.binding_context.rapids_mpf_alloc_device_bytes_observer.assert_not_called()
 
 
 def test_stops_streams_when_periodic_counter_sample_fails() -> None:
@@ -104,7 +102,9 @@ def test_stops_streams_when_periodic_counter_sample_fails() -> None:
     stats.add_stat("alloc-device-bytes", 32)
     session = MagicMock()
     binding = session.binding_context
-    counter = binding.rapids_mpf_byte_counter_observer.return_value.handle.return_value
+    counter = (
+        binding.rapids_mpf_alloc_device_bytes_observer.return_value.handle.return_value
+    )
     memory = binding.memory_resource_occupancy_observer.return_value.handle.return_value
     failed = threading.Event()
     caller = threading.current_thread()
@@ -175,7 +175,7 @@ def test_does_not_join_thread_when_start_fails(
     observer.handle.side_effect = metrics
     stats = Statistics(enable=True)
     stats.add_stat("alloc-device-bytes", 32)
-    counter = session.binding_context.rapids_mpf_byte_counter_observer.return_value.handle.return_value
+    counter = session.binding_context.rapids_mpf_alloc_device_bytes_observer.return_value.handle.return_value
     thread = MagicMock()
     thread.start.side_effect = RuntimeError("thread start failed")
     monkeypatch.setattr(

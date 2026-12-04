@@ -342,22 +342,74 @@ metrics:
     samples:
       sampled: {}
 
-  RapidsMPFByteCounter:
-    doc: >-
-      Raw cumulative byte counter from the worker's RapidsMPF statistics.
-      The query defines the sampling window; readings can include bytes
-      recorded before the query began.
+  RapidsMPFAllocDeviceBytes:
+    doc: Cumulative bytes allocated by RapidsMPF on the device.
     type: f64
     unit: By
-    events:
+    events: &rapidsmpf_counter_events
       started:
         attributes:
           query: { scope-ref: Query }
           worker: { ref: Worker }
-          stat_name: string
       stopped: {}
-    samples:
+    samples: &rapidsmpf_counter_samples
       sampled: {}
+
+  RapidsMPFAllocHostBytes:
+    doc: Cumulative bytes allocated by RapidsMPF in pageable host memory.
+    type: f64
+    unit: By
+    events: *rapidsmpf_counter_events
+    samples: *rapidsmpf_counter_samples
+
+  RapidsMPFAllocPinnedHostBytes:
+    doc: Cumulative bytes allocated by RapidsMPF in pinned host memory.
+    type: f64
+    unit: By
+    events: *rapidsmpf_counter_events
+    samples: *rapidsmpf_counter_samples
+
+  RapidsMPFCopyDeviceToHostBytes:
+    doc: Cumulative bytes copied by RapidsMPF from device to pageable host memory.
+    type: f64
+    unit: By
+    events: *rapidsmpf_counter_events
+    samples: *rapidsmpf_counter_samples
+
+  RapidsMPFCopyHostToDeviceBytes:
+    doc: Cumulative bytes copied by RapidsMPF from pageable host to device memory.
+    type: f64
+    unit: By
+    events: *rapidsmpf_counter_events
+    samples: *rapidsmpf_counter_samples
+
+  RapidsMPFCopyDeviceToPinnedHostBytes:
+    doc: Cumulative bytes copied by RapidsMPF from device to pinned host memory.
+    type: f64
+    unit: By
+    events: *rapidsmpf_counter_events
+    samples: *rapidsmpf_counter_samples
+
+  RapidsMPFCopyPinnedHostToDeviceBytes:
+    doc: Cumulative bytes copied by RapidsMPF from pinned host to device memory.
+    type: f64
+    unit: By
+    events: *rapidsmpf_counter_events
+    samples: *rapidsmpf_counter_samples
+
+  RapidsMPFShufflePayloadSendBytes:
+    doc: Cumulative remote shuffle payload bytes sent by this worker.
+    type: f64
+    unit: By
+    events: *rapidsmpf_counter_events
+    samples: *rapidsmpf_counter_samples
+
+  RapidsMPFShufflePayloadRecvBytes:
+    doc: Cumulative remote shuffle payload bytes received by this worker.
+    type: f64
+    unit: By
+    events: *rapidsmpf_counter_events
+    samples: *rapidsmpf_counter_samples
 
 fsms:
   Engine:

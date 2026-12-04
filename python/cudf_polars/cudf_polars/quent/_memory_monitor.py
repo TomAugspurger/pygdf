@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import threading
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
     import uuid
@@ -21,19 +21,42 @@ if TYPE_CHECKING:
 
 __all__ = ["memory_resource_sampler"]
 
-_BYTE_COUNTER_NAMES = frozenset(
-    {
-        "alloc-device-bytes",
-        "alloc-host-bytes",
-        "alloc-pinned_host-bytes",
-        "copy-device-to-host-bytes",
-        "copy-host-to-device-bytes",
-        "copy-device-to-pinned_host-bytes",
-        "copy-pinned_host-to-device-bytes",
-        "shuffle-payload-send",
-        "shuffle-payload-recv",
-    }
-)
+
+class _CounterHandle(Protocol):
+    def started(self, *, query: uuid.UUID, worker: uuid.UUID) -> None: ...
+    def sampled(self, *, value: float) -> None: ...
+    def stopped(self) -> None: ...
+
+
+_BYTE_COUNTER_OBSERVERS: dict[
+    str, Callable[[quent_bindings.Context], _CounterHandle]
+] = {
+    "alloc-device-bytes": lambda ctx: (
+        ctx.rapids_mpf_alloc_device_bytes_observer().handle()
+    ),
+    "alloc-host-bytes": lambda ctx: ctx.rapids_mpf_alloc_host_bytes_observer().handle(),
+    "alloc-pinned_host-bytes": lambda ctx: (
+        ctx.rapids_mpf_alloc_pinned_host_bytes_observer().handle()
+    ),
+    "copy-device-to-host-bytes": lambda ctx: (
+        ctx.rapids_mpf_copy_device_to_host_bytes_observer().handle()
+    ),
+    "copy-host-to-device-bytes": lambda ctx: (
+        ctx.rapids_mpf_copy_host_to_device_bytes_observer().handle()
+    ),
+    "copy-device-to-pinned_host-bytes": lambda ctx: (
+        ctx.rapids_mpf_copy_device_to_pinned_host_bytes_observer().handle()
+    ),
+    "copy-pinned_host-to-device-bytes": lambda ctx: (
+        ctx.rapids_mpf_copy_pinned_host_to_device_bytes_observer().handle()
+    ),
+    "shuffle-payload-send": lambda ctx: (
+        ctx.rapids_mpf_shuffle_payload_send_bytes_observer().handle()
+    ),
+    "shuffle-payload-recv": lambda ctx: (
+        ctx.rapids_mpf_shuffle_payload_recv_bytes_observer().handle()
+    ),
+}
 
 
 @contextlib.contextmanager
@@ -85,7 +108,7 @@ def memory_resource_sampler(
     """
     stop_event = threading.Event()
     metrics: dict[uuid.UUID, quent_bindings.MemoryResourceOccupancyHandle] = {}
-    counters: dict[str, quent_bindings.RapidsMpfByteCounterHandle] = {}
+    counters: dict[str, _CounterHandle] = {}
     errors: list[BaseException] = []
     thread: threading.Thread | None = None
     thread_started = False
@@ -96,12 +119,13 @@ def memory_resource_sampler(
         # Copy once under the statistics lock; to_dict() rounds via JSON.
         snapshot = statistics.copy()
         for name in snapshot.list_stat_names():
-            if name not in _BYTE_COUNTER_NAMES:
+            factory = _BYTE_COUNTER_OBSERVERS.get(name)
+            if factory is None:
                 continue
             value = snapshot.get_stat(name)["value"]
             if name not in counters:
-                handle = quent_session.binding_context.rapids_mpf_byte_counter_observer().handle()
-                handle.started(query=query_id, worker=worker_id, stat_name=name)
+                handle = factory(quent_session.binding_context)
+                handle.started(query=query_id, worker=worker_id)
                 counters[name] = handle
             counters[name].sampled(value=float(value))
 
@@ -129,8 +153,7 @@ def memory_resource_sampler(
             except BaseException as error:
                 errors.append(error)
         handles: tuple[
-            quent_bindings.MemoryResourceOccupancyHandle
-            | quent_bindings.RapidsMpfByteCounterHandle,
+            quent_bindings.MemoryResourceOccupancyHandle | _CounterHandle,
             ...,
         ] = (
             *metrics.values(),

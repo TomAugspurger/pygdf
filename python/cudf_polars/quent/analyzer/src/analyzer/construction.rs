@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::{
     CudfPolarsUiAnalyzer,
-    byte_counter::{ByteCounterBuilder, ByteCounterReading},
+    byte_counter::{ByteCounterBuilder, ByteCounterEvent, ByteCounterReading, byte_counter_event},
 };
 use crate::{
     actor::{ActorBuilder, ActorSpan},
@@ -18,8 +18,8 @@ use crate::{
     generated::{
         ActorEvent, CudfPolarsEvent, DataChannelEvent, DeviceMemoryEvent, EngineEvent,
         EvaluateEvent, MemoryResourceOccupancyEvent, OperatorEvent, PlanEvent, PortEvent,
-        ProcessorEvent, QueryEvent, QueryGroupEvent, RapidsMpfByteCounterEvent,
-        SampledMemoryResourceEvent, StorageEvent, ThreadPoolEvent, WorkerEvent,
+        ProcessorEvent, QueryEvent, QueryGroupEvent, SampledMemoryResourceEvent, StorageEvent,
+        ThreadPoolEvent, WorkerEvent,
     },
     memory_sample::{MemorySampleBuilder, MemorySampleSpan},
     model::CudfPolarsModelBuilder,
@@ -43,6 +43,13 @@ impl CudfPolarsUiAnalyzer {
         let mut resources = HashMap::new();
         let mut resource_groups = HashMap::new();
         for event in events {
+            if let Some(counter_event) = byte_counter_event(&event.data) {
+                byte_counter_builders
+                    .entry(event.id)
+                    .or_default()
+                    .push(event.timestamp, counter_event);
+                continue;
+            }
             match &event.data {
                 CudfPolarsEvent::Actor(actor_event) => {
                     actor_builders
@@ -61,12 +68,6 @@ impl CudfPolarsUiAnalyzer {
                         .entry(event.id)
                         .or_default()
                         .push(event.timestamp, sample_event);
-                }
-                CudfPolarsEvent::RapidsMpfByteCounter(counter_event) => {
-                    byte_counter_builders
-                        .entry(event.id)
-                        .or_default()
-                        .push(event.timestamp, counter_event);
                 }
                 CudfPolarsEvent::ThreadPool(ThreadPoolEvent::Declared {
                     instance_name,
@@ -185,9 +186,7 @@ impl CudfPolarsUiAnalyzer {
             }
         }
         for readings in byte_counters_by_query.values_mut() {
-            readings.sort_by(|a, b| {
-                (a.worker_id, &a.stat_name, a.id).cmp(&(b.worker_id, &b.stat_name, b.id))
-            });
+            readings.sort_by_key(|reading| (reading.worker_id, reading.stat_name, reading.id));
         }
         for actor in &actors {
             if let Ok(operator) = model.operator_mut(actor.operator_id) {
@@ -284,12 +283,11 @@ fn events_for_engine(
                 }
                 CudfPolarsEvent::MemoryResourceOccupancy(
                     MemoryResourceOccupancyEvent::Started { query, .. },
-                )
-                | CudfPolarsEvent::RapidsMpfByteCounter(RapidsMpfByteCounterEvent::Started {
-                    query,
-                    ..
-                }) => Some(query.target),
-                _ => None,
+                ) => Some(query.target),
+                _ => match byte_counter_event(&event.data) {
+                    Some(ByteCounterEvent::Started { query, .. }) => Some(query),
+                    _ => None,
+                },
             };
             parent_id.map(|parent_id| (event.id, parent_id))
         })

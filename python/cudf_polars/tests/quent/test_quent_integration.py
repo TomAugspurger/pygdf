@@ -88,6 +88,16 @@ def _of_type(events: list[dict[str, Any]], entity: str) -> list[dict[str, Any]]:
 
 
 def test_rapidsmpf_byte_counter_streams(quent_context: QuentConfig) -> None:
+    new_counters = {
+        "alloc-host-bytes": "AllocHostBytes",
+        "alloc-pinned_host-bytes": "AllocPinnedHostBytes",
+        "copy-device-to-host-bytes": "CopyDeviceToHostBytes",
+        "copy-host-to-device-bytes": "CopyHostToDeviceBytes",
+        "copy-device-to-pinned_host-bytes": "CopyDeviceToPinnedHostBytes",
+        "copy-pinned_host-to-device-bytes": "CopyPinnedHostToDeviceBytes",
+        "shuffle-payload-send": "ShufflePayloadSendBytes",
+        "shuffle-payload-recv": "ShufflePayloadRecvBytes",
+    }
     # Only the initial and final snapshots run for this short query.
     config = dataclasses.replace(quent_context, device_memory_poll_interval_s=60)
     controller = QuentControllerRuntime.create(config, backend="test")
@@ -114,30 +124,29 @@ def test_rapidsmpf_byte_counter_streams(quent_context: QuentConfig) -> None:
                 worker.query(query_id),
             ):
                 stats.add_stat("alloc-device-bytes", 1)
-                stats.add_stat("copy-device-to-host-bytes", 64)
+                for value, name in enumerate(new_counters, start=64):
+                    stats.add_stat(name, value)
         finally:
             worker.close()
     finally:
         controller.close()
 
-    entity = "RapidsMPFByteCounter"
-    streams: dict[str, list[Any]] = {}
-    for event in _of_type(_stored_events(config.run_root), entity):
-        streams.setdefault(event["id"], []).append(event["data"][entity])
-    assert len(streams) == 2
-    assert {
-        stream[0]["Started"]["stat_name"]: stream[1:-1] for stream in streams.values()
-    } == {
-        "alloc-device-bytes": [
-            {"Sampled": {"value": 1_234_567}},
-            {"Sampled": {"value": 1_234_568}},
-        ],
-        "copy-device-to-host-bytes": [{"Sampled": {"value": 64}}],
-    }
-    for stream in streams.values():
-        assert stream[0]["Started"]["worker"]["target"] == str(worker_id)
-        assert stream[0]["Started"]["query"]["target"] == str(query_id)
-        assert stream[-1] == "Stopped"
+    events = _stored_events(config.run_root)
+    for suffix, values in {
+        "AllocDeviceBytes": [1_234_567, 1_234_568],
+        **{
+            suffix: [value]
+            for value, suffix in enumerate(new_counters.values(), start=64)
+        },
+    }.items():
+        entity = f"RapidsMPF{suffix}"
+        stream = _of_type(events, entity)
+        assert len({event["id"] for event in stream}) == 1
+        payloads = [event["data"][entity] for event in stream]
+        assert payloads[0]["Started"]["worker"]["target"] == str(worker_id)
+        assert payloads[0]["Started"]["query"]["target"] == str(query_id)
+        assert payloads[1:-1] == [{"Sampled": {"value": value}} for value in values]
+        assert payloads[-1] == "Stopped"
 
 
 def _disable_logging(level: int) -> None:

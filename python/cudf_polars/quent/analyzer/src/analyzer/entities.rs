@@ -40,7 +40,12 @@ impl CudfPolarsUiAnalyzer {
         let engine_id = self.model.query_view(query_id)?.engine()?.id();
         let scope = match entry.filter.scope.as_ref() {
             Some(EntityScope::Resource { resource_id }) => {
-                if !self.resources.contains_key(resource_id) {
+                if !self.resources.contains_key(resource_id)
+                    && !self
+                        .byte_counters_by_query
+                        .get(&query_id)
+                        .is_some_and(|counters| counters.iter().any(|c| c.id == *resource_id))
+                {
                     return Err(AnalyzerError::InvalidArgument(format!(
                         "unknown resource {resource_id:?}"
                     )));

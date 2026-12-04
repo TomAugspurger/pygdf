@@ -21,8 +21,8 @@ use crate::{
         ActorEvent, ColumnSchema, CudfPolars, CudfPolarsEvent, DataFrameSchema, EngineEvent,
         EvaluateEvent, Implementation, JoinFilterPushdownDetails, MemoryResourceOccupancyEvent,
         OperatorEvent, OperatorSchemas, OperatorStatistics, PlanEvent, ProcessorEvent, QueryEvent,
-        QueryGroupEvent, RapidsMpfByteCounterEvent, RuntimePrefilterStatistics,
-        SampledMemoryResourceEvent, ThreadPoolEvent, WorkerEvent,
+        QueryGroupEvent, RapidsMpfAllocDeviceBytesEvent, RapidsMpfShufflePayloadRecvBytesEvent,
+        RuntimePrefilterStatistics, SampledMemoryResourceEvent, ThreadPoolEvent, WorkerEvent,
     },
     resource::{EVALUATE_ENTITY_TYPE, PROCESSOR_RESOURCE_TYPE},
 };
@@ -98,6 +98,7 @@ fn builds_query_bundle_from_generated_events() {
     let incomplete_evaluate_id = Uuid::now_v7();
     let sampled_memory_id = Uuid::now_v7();
     let memory_occupancy_id = Uuid::now_v7();
+    let shuffle_counter_id = Uuid::now_v7();
     let mut events = vec![
         Event::new(
             engine_id,
@@ -472,30 +473,47 @@ fn builds_query_bundle_from_generated_events() {
             CudfPolarsEvent::Query(QueryEvent::Completed { seq: 3 }),
         ),
     ]);
-    for (worker, name, value, stopped) in [
-        (worker_id, "alloc-device-bytes", 88.5, true),
-        (idle_worker_id, "shuffle-payload-recv", 16.0, false),
-        (foreign_worker_id, "alloc-device-bytes", 999.0, true),
-    ] {
+    let shuffle_event = |timestamp, data| {
+        Event::new(
+            shuffle_counter_id,
+            timestamp,
+            CudfPolarsEvent::RapidsMpfShufflePayloadRecvBytes(data),
+        )
+    };
+    events.extend([
+        shuffle_event(
+            5,
+            RapidsMpfShufflePayloadRecvBytesEvent::Started {
+                query: EntityRef::new(query_id, ()),
+                worker: EntityRef::new(idle_worker_id, ()),
+            },
+        ),
+        shuffle_event(
+            12,
+            RapidsMpfShufflePayloadRecvBytesEvent::Sampled { value: 16.0 },
+        ),
+    ]);
+    for (worker, value) in [(worker_id, 88.5), (foreign_worker_id, 999.0)] {
         let id = Uuid::now_v7();
         let event = |timestamp, data| {
-            Event::new(id, timestamp, CudfPolarsEvent::RapidsMpfByteCounter(data))
+            Event::new(
+                id,
+                timestamp,
+                CudfPolarsEvent::RapidsMpfAllocDeviceBytes(data),
+            )
         };
         events.extend([
-            event(12, RapidsMpfByteCounterEvent::Sampled { value }),
+            event(12, RapidsMpfAllocDeviceBytesEvent::Sampled { value }),
             event(
                 5,
-                RapidsMpfByteCounterEvent::Started {
+                RapidsMpfAllocDeviceBytesEvent::Started {
                     query: EntityRef::new(query_id, ()),
                     worker: EntityRef::new(worker, ()),
-                    stat_name: name.to_owned(),
                 },
             ),
-            event(8, RapidsMpfByteCounterEvent::Sampled { value: 1000.0 }),
+            event(8, RapidsMpfAllocDeviceBytesEvent::Sampled { value: 1000.0 }),
+            event(13, RapidsMpfAllocDeviceBytesEvent::Stopped),
         ]);
-        if stopped {
-            events.push(event(13, RapidsMpfByteCounterEvent::Stopped));
-        }
     }
 
     let analyzer = CudfPolarsUiAnalyzer::try_new(engine_id, events.into_iter()).unwrap();
@@ -537,6 +555,19 @@ fn builds_query_bundle_from_generated_events() {
         panic!("expected byte counter readings")
     };
     assert_eq!(counters.len(), 2);
+    let alloc_lane = bundle
+        .entities
+        .resources
+        .values()
+        .find(|resource| resource.type_name == "rapidsmpf_alloc-device-bytes")
+        .unwrap();
+    assert_eq!(alloc_lane.parent_group_id, worker_id);
+    assert_eq!(alloc_lane.instance_name, "alloc-device-bytes (cumulative)");
+    assert_eq!(
+        bundle.entities.resources[&shuffle_counter_id].parent_group_id,
+        idle_worker_id
+    );
+    assert!(!other_bundle.entities.resources.contains_key(&alloc_lane.id));
     for (worker, name, value, complete) in [
         (worker_id, "alloc-device-bytes", 88.5, 1),
         (idle_worker_id, "shuffle-payload-recv", 16.0, 0),
@@ -575,6 +606,11 @@ fn builds_query_bundle_from_generated_events() {
             child,
             quent_ui::ResourceTree::ResourceGroup(node)
                 if node.id == quent_query_engine_ui::EntityRef::Worker(idle_worker_id)
+                    && node.children.iter().any(|child| matches!(
+                        child,
+                        quent_ui::ResourceTree::Resource(quent_query_engine_ui::EntityRef::Resource(id))
+                            if *id == shuffle_counter_id
+                    ))
         )
     }));
     assert!(
@@ -653,6 +689,14 @@ fn builds_query_bundle_from_generated_events() {
                     "sampled-memory".to_owned(),
                     resource_timeline_request(sampled_memory_id, None, None),
                 ),
+                (
+                    "alloc-counter".to_owned(),
+                    resource_timeline_request(alloc_lane.id, None, None),
+                ),
+                (
+                    "shuffle-counter".to_owned(),
+                    resource_timeline_request(shuffle_counter_id, None, None),
+                ),
             ]
             .into_iter()
             .collect(),
@@ -690,6 +734,31 @@ fn builds_query_bundle_from_generated_events() {
             .iter()
             .any(|&value| value > 0.0)
     );
+    for (entry, expected) in [
+        (
+            "alloc-counter",
+            serde_json::json!([1000.0, 88.5, 88.5, 88.5]),
+        ),
+        (
+            "shuffle-counter",
+            serde_json::json!([null, 16.0, 16.0, 16.0]),
+        ),
+    ] {
+        let BulkTimelinesResponseEntry::Ok {
+            config,
+            data: UiResourceTimeline::Binned(timeline),
+            ..
+        } = &response.entries[entry]
+        else {
+            panic!("expected a binned timeline for {entry}")
+        };
+        assert_eq!(config.span.start(), 0.0);
+        assert_eq!(config.num_bins, 4);
+        assert_eq!(
+            serde_json::to_value(&timeline.capacities_values["cumulative_bytes"]).unwrap(),
+            expected
+        );
+    }
 
     let entities = analyzer
         .list_entities(entity_list_request(
@@ -780,12 +849,12 @@ fn imports_generated_filesystem_layout() {
         CudfPolarsEvent::Engine(EngineEvent::Init { .. })
     ));
 
-    let counter_dir = context.join("RapidsMPFByteCounter");
+    let counter_dir = context.join("RapidsMPFAllocDeviceBytes");
     std::fs::create_dir_all(&counter_dir).unwrap();
     let event = Event::new(
         Uuid::now_v7(),
         2,
-        RapidsMpfByteCounterEvent::Sampled { value: 64.0 },
+        RapidsMpfAllocDeviceBytesEvent::Sampled { value: 64.0 },
     );
     std::fs::write(
         counter_dir.join("events.ndjson"),
@@ -797,9 +866,9 @@ fn imports_generated_filesystem_layout() {
             .unwrap()
             .any(|event| matches!(
                 event.data,
-                CudfPolarsEvent::RapidsMpfByteCounter(RapidsMpfByteCounterEvent::Sampled {
-                    value: 64.0
-                })
+                CudfPolarsEvent::RapidsMpfAllocDeviceBytes(
+                    RapidsMpfAllocDeviceBytesEvent::Sampled { value: 64.0 }
+                )
             ))
     );
 }
