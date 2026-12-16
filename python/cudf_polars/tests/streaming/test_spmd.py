@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -27,6 +28,7 @@ from cudf_polars.engine.hardware_binding import HardwareBindingPolicy
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.engine.spmd import (
     SPMDEngine,
+    SPMDResources,
     allgather_polars_dataframe,
     use_gpu,
 )
@@ -421,6 +423,142 @@ def test_reset_keeps_comm_alive(comm: Communicator) -> None:
         # Engine still drives a real query.
         result = pl.LazyFrame({"a": [1, 2, 3]}).collect(engine=engine)
         assert sorted(result["a"].to_list()) == [1, 2, 3]
+
+
+def test_resources_reuse(comm: Communicator) -> None:
+    previous_mr = rmm.mr.get_current_device_resource()
+    baseline = StreamingOptions(max_rows_per_partition=10, statistics=True)
+    with SPMDResources.create(baseline, comm=comm) as resources:
+        with SPMDEngine.from_resources(resources) as first:
+            context = first.context
+            allocator = first._base_mr
+            executor = first.py_executor
+            uid = first._store_uid
+            assert first.config["executor_options"]["max_rows_per_partition"] == 10
+            result = first.execute(pl.LazyFrame({"a": [1, 2, 3]}))
+        assert rmm.mr.get_current_device_resource() is previous_mr
+        with pytest.raises(pl.exceptions.ComputeError, match="shut-down engine"):
+            pl.LazyFrame({"a": [0]}).collect(engine=first)
+        with SPMDEngine.from_resources(
+            resources,
+            StreamingOptions(max_rows_per_partition=3, spill_device_limit="70%"),
+        ) as second:
+            assert second is not first
+            assert second.context is not context
+            assert second._base_mr is allocator
+            assert second.py_executor is executor
+            assert second.comm is comm
+            assert second._store_uid != uid
+            assert second.config["executor_options"]["max_rows_per_partition"] == 3
+            assert second.rapidsmpf_options.get_strings()["spill_device_limit"] == "70%"
+            fresh = second.execute(pl.LazyFrame({"a": [4, 5]}))
+            result.release()  # A stale finalizer must not delete the new store.
+            assert_frame_equal(
+                fresh.lazy().collect(engine=second), pl.DataFrame({"a": [4, 5]})
+            )
+            with pytest.RaisesGroup(
+                pytest.RaisesExc(RuntimeError, match="store no longer exists")
+            ):
+                result.lazy().collect(engine=second)
+        with SPMDEngine.from_resources(resources) as third:
+            assert third.config["executor_options"]["max_rows_per_partition"] == 10
+    assert rmm.mr.get_current_device_resource() is previous_mr
+
+
+def test_resources_accept_matching_fixed_options(comm: Communicator) -> None:
+    options = StreamingOptions(
+        num_py_executors=2,
+        hardware_binding=HardwareBindingPolicy(enabled=False),
+        log="WARN",
+    )
+    with (
+        SPMDResources.create(options, comm=comm) as resources,
+        SPMDEngine.from_resources(resources, options) as engine,
+    ):
+        assert engine.py_executor._max_workers == 2
+
+
+def test_resources_shutdown_active_engine(comm: Communicator) -> None:
+    resources = SPMDResources.create(comm=comm)
+    engine = SPMDEngine.from_resources(resources)
+    resources.shutdown()
+    resources.shutdown()
+    engine.shutdown()
+    with pytest.raises(RuntimeError, match="shutdown"):
+        _ = engine.context
+    with pytest.raises(RuntimeError, match="shut-down resources"):
+        SPMDEngine.from_resources(resources)
+    # The supplied communicator remains usable.
+    with SPMDEngine(comm=comm) as new_engine:
+        assert new_engine._run(lambda: 1) == [1] * new_engine.nranks
+
+
+@pytest.mark.parametrize(
+    "options, key",
+    [
+        (StreamingOptions(num_py_executors=1), "num_py_executors"),
+        (
+            StreamingOptions(hardware_binding=HardwareBindingPolicy(enabled=False)),
+            "hardware_binding",
+        ),
+        (
+            StreamingOptions(
+                memory_resource_config=MemoryResourceConfig(
+                    qualname="rmm.mr.CudaMemoryResource"
+                )
+            ),
+            "memory_resource_config",
+        ),
+        (StreamingOptions(log="TRACE"), "log"),
+        (StreamingOptions(ucxx_progress_mode="polling"), "ucxx_progress_mode"),
+    ],
+)
+def test_resources_reject_fixed_options(
+    comm: Communicator, options: StreamingOptions, key: str
+) -> None:
+    with SPMDResources.create(comm=comm) as resources:
+        with pytest.raises(ValueError, match=key):
+            SPMDEngine.from_resources(resources, options)
+        with SPMDEngine.from_resources(resources) as engine:
+            assert engine.comm is comm
+
+
+def test_resources_require_idle_session(comm: Communicator) -> None:
+    with (
+        SPMDResources.create(comm=comm) as resources,
+        SPMDEngine.from_resources(resources) as engine,
+    ):
+        with pytest.raises(RuntimeError, match="Close the active engine"):
+            SPMDEngine.from_resources(resources)
+        assert engine._run(lambda: 1) == [1] * engine.nranks
+
+
+def test_resources_failed_session_restores_state(comm: Communicator) -> None:
+    previous_mr = rmm.mr.get_current_device_resource()
+    with SPMDResources.create(comm=comm) as resources:
+        with (
+            patch(
+                "cudf_polars.engine.spmd.StreamingEngine.__init__",
+                side_effect=ValueError("invalid configuration"),
+            ),
+            pytest.raises(ValueError, match="invalid configuration"),
+        ):
+            SPMDEngine.from_resources(resources)
+        assert rmm.mr.get_current_device_resource() is previous_mr
+        with SPMDEngine.from_resources(resources) as engine:
+            assert engine.comm is comm
+
+
+def test_resources_require_creating_thread(comm: Communicator) -> None:
+    with (
+        SPMDResources.create(comm=comm) as resources,
+        SPMDEngine.from_resources(resources) as engine,
+    ):
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            for close in (engine.shutdown, resources.shutdown):
+                with pytest.raises(RuntimeError, match="thread that created"):
+                    executor.submit(close).result()
+        assert engine._run(lambda: 1) == [1] * engine.nranks
 
 
 def test_reset_updates_executor_options(comm: Communicator) -> None:

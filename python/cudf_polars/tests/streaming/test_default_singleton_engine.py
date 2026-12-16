@@ -228,7 +228,7 @@ def _body_singleton_blocked_when_explicit_alive(timeout_seconds: int) -> None:
     from cudf_polars.engine.default_singleton_engine import (
         DefaultSingletonEngine,
     )
-    from cudf_polars.engine.spmd import SPMDEngine
+    from cudf_polars.engine.spmd import SPMDEngine, SPMDResources
 
     assert StreamingEngine._active_engine_count() == 0
 
@@ -239,6 +239,12 @@ def _body_singleton_blocked_when_explicit_alive(timeout_seconds: int) -> None:
     ):
         DefaultSingletonEngine.get_or_create()
     assert StreamingEngine._active_engine_count() == 0
+
+    with (
+        SPMDResources.create(),
+        pytest.raises(RuntimeError, match="reusable resources"),
+    ):
+        DefaultSingletonEngine.get_or_create()
 
     # Active-count tracks DefaultSingletonEngine's own lifecycle too.
     with DefaultSingletonEngine.get_or_create():

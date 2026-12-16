@@ -18,6 +18,7 @@ from rapidsmpf.progress_thread import ProgressThread
 from rapidsmpf.statistics import Statistics
 
 from cudf_polars.engine.core import (
+    _StreamingResources,
     resolve_rapidsmpf_options,
 )
 from cudf_polars.engine.spmd import SPMDEngine
@@ -256,12 +257,17 @@ class DefaultSingletonEngine(SPMDEngine):
         # instance could destroy the Context off-thread, violating rapidsmpf's
         # same-thread teardown invariant.
         active_count = SPMDEngine._active_engine_count()
-        if active_count > 1:
+        with _StreamingResources._resources_lock:
+            other_resources = any(
+                resources is not self._resources
+                for resources in _StreamingResources._live_resources
+            )
+        if active_count > 1 or other_resources:
             SPMDEngine.shutdown(self)
             raise RuntimeError(
                 f"Cannot start the default GPU engine (e.g. "
                 f'`.collect(engine="gpu")`) while {active_count - 1} '
-                "explicit streaming engine(s) are alive. While "
+                "explicit streaming engine(s) are alive or reusable resources exist. While "
                 "explicit engines are in use, the default engine "
                 "cannot also exist. Shut them down first or exit "
                 "their `with` blocks."

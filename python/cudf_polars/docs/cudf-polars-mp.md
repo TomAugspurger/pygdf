@@ -710,6 +710,41 @@ may silently collide with an ID already reserved by an active collective inside 
 The result is guaranteed to be a `pl.DataFrame` containing rows from all ranks in rank order
 (rank 0 first, then rank 1, …, rank N-1).
 
+### Reusing SPMD resources
+
+Use `SPMDResources` to keep a communicator, base RMM allocator and Python thread
+pool alive across sequential engines. Each engine has its own streaming Context,
+CUDA stream pool, configuration, statistics span and persisted-result store.
+
+```python
+from cudf_polars.engine.options import StreamingOptions
+from cudf_polars.engine.spmd import SPMDEngine, SPMDResources
+
+with SPMDResources.create(StreamingOptions(num_py_executors=4)) as resources:
+    with SPMDEngine.from_resources(resources) as engine:
+        first = query.collect(engine=engine)
+
+    with SPMDEngine.from_resources(
+        resources, StreamingOptions(max_rows_per_partition=100_000)
+    ) as engine:
+        second = query.collect(engine=engine)
+```
+
+Close the active engine before creating another on the same resources. Closing
+the resource handle also closes any active engine. Engine and resource creation
+and shutdown are collective operations and must run on the thread that created
+the resources. Shutting down an engine invalidates its persisted query results.
+
+Options passed to `from_resources` override the resource baseline; settings from
+the previous engine do not carry forward. Python executor size, hardware binding,
+base memory-resource configuration, communicator log level and UCXX progress
+mode are fixed by the resources. To change those settings, create new resources.
+KvikIO settings still apply to the entire process, including reactor settings
+that cannot change after the reactor pool starts.
+
+The existing `SPMDEngine(...)` and `SPMDEngine.from_options(...)` constructors
+create private resources and release them on engine shutdown.
+
 ### Reusing a communicator
 
 By default `SPMDEngine` bootstraps a new UCXX communicator on every construction.

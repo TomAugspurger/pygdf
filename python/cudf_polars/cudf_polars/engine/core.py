@@ -23,6 +23,7 @@ import pylibcudf as plc
 from cudf_streaming.table_chunk import TableChunk
 from rapidsmpf.coll import AllGather
 from rapidsmpf.config import Options
+from rapidsmpf.config_defaults import DEFAULTS as RAPIDSMPF_DEFAULTS
 from rapidsmpf.memory.packed_data import PackedData
 from rapidsmpf.memory.pinned_memory_resource import (
     is_pinned_memory_resources_supported,
@@ -296,6 +297,109 @@ class ClusterInfo:
         )
 
 
+class _StreamingResources:
+    _live_resources: ClassVar[weakref.WeakSet[_StreamingResources]] = weakref.WeakSet()
+    _resources_lock: ClassVar[threading.Lock] = threading.Lock()
+
+    def __init__(
+        self,
+        rapidsmpf_options: Options,
+        executor_options: dict[str, Any],
+        engine_options: dict[str, Any],
+    ) -> None:
+        self._thread_id = threading.get_ident()
+        self._resource_stack: contextlib.ExitStack | None = contextlib.ExitStack()
+        self._engine_ref: weakref.ReferenceType[StreamingEngine] | None = None
+        self._cluster_infos: list[ClusterInfo] | None = None
+        self._rapidsmpf_defaults = rapidsmpf_options.get_strings()
+        self._executor_defaults = dict(executor_options)
+        self._executor_defaults.setdefault("num_py_executors", 8)
+        self._engine_defaults = dict(engine_options)
+        with self._resources_lock:
+            self._live_resources.add(self)
+
+    def _check_thread(self) -> None:
+        if threading.get_ident() != self._thread_id:
+            raise RuntimeError("Resources must be used on the thread that created them")
+
+    def _check_available(self) -> None:
+        self._check_thread()
+        if self._resource_stack is None:
+            raise RuntimeError("Cannot use shut-down resources")
+        if self._engine_ref is not None:
+            raise RuntimeError("Close the active engine before reusing its resources")
+
+    def _acquire(self, engine: StreamingEngine) -> None:
+        self._check_available()
+        self._engine_ref = weakref.ref(engine)
+
+    def _release(self) -> None:
+        self._engine_ref = None
+
+    def _resolve_options(
+        self,
+        rapidsmpf_options: Options | None,
+        executor_options: dict[str, Any] | None,
+        engine_options: dict[str, Any] | None,
+    ) -> tuple[Options, dict[str, Any], dict[str, Any]]:
+        self._check_available()
+        executor_options = dict(executor_options or {})
+        engine_options = dict(engine_options or {})
+        check_reserved_keys(executor_options, engine_options)
+        overrides = {} if rapidsmpf_options is None else rapidsmpf_options.get_strings()
+        for supplied, defaults, names in (
+            (executor_options, self._executor_defaults, ("num_py_executors",)),
+            (
+                engine_options,
+                self._engine_defaults,
+                ("hardware_binding", "memory_resource_config"),
+            ),
+            (
+                overrides,
+                {**RAPIDSMPF_DEFAULTS, **self._rapidsmpf_defaults},
+                ("log", "ucxx_progress_mode"),
+            ),
+        ):
+            for name in names:
+                if name in supplied and supplied[name] != defaults.get(name):
+                    raise ValueError(
+                        f"{name} is fixed by the resources; create new resources to change it"
+                    )
+        return (
+            Options(self._rapidsmpf_defaults | overrides),
+            self._executor_defaults | executor_options,
+            self._engine_defaults | engine_options,
+        )
+
+    def shutdown(self) -> None:
+        """Close the active engine and all owned resources, on their creating thread."""
+        if self._resource_stack is None:
+            return
+        self._check_thread()
+        stack, self._resource_stack = self._resource_stack, None
+        try:
+            if (
+                self._engine_ref is not None
+                and (engine := self._engine_ref()) is not None
+            ):
+                engine.shutdown()
+        finally:
+            try:
+                stack.close()
+            finally:
+                with self._resources_lock:
+                    self._live_resources.discard(self)
+
+    def __enter__(self) -> Self:
+        """Return the resources, ready to construct an engine."""
+        self._check_available()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        """Close the resources and any active engine."""
+        self.shutdown()
+
+
 class StreamingEngine(pl.GPUEngine):
     """
     Base class for multi-GPU Polars engines.
@@ -338,6 +442,9 @@ class StreamingEngine(pl.GPUEngine):
     exit_stack
         A :class:`contextlib.ExitStack` whose registered contexts are closed
         when :meth:`shutdown` is called. If ``None``, an empty stack is created.
+    cluster_infos
+        Cached diagnostics for fixed rank membership. If omitted, gather them
+        from the ranks during construction.
     """
 
     _quent_runtime: cudf_polars.quent._runtime.QuentControllerRuntime | None
@@ -355,6 +462,7 @@ class StreamingEngine(pl.GPUEngine):
         executor_options: dict[str, Any],
         engine_options: dict[str, Any],
         exit_stack: contextlib.ExitStack | None = None,
+        cluster_infos: list[ClusterInfo] | None = None,
     ):
         # Refuse to construct if a ``DefaultSingletonEngine`` is alive
         # (no-op for the singleton itself).
@@ -373,7 +481,9 @@ class StreamingEngine(pl.GPUEngine):
         )
 
         # Gather `min_device_size` from the cluster
-        cluster_infos: list[ClusterInfo] = self.gather_cluster_info()
+        if cluster_infos is None:
+            cluster_infos = self.gather_cluster_info()
+        self._cluster_infos = cluster_infos
         device_memories = [info.device_memory for info in cluster_infos]
         executor_options["min_device_size"] = (
             None

@@ -11,7 +11,7 @@ import json
 import os
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import cuda.bindings.driver as cuda_driver
 import cuda.core
@@ -46,6 +46,7 @@ from cudf_polars.engine import persisted_result, rank_local_store
 from cudf_polars.engine.core import (
     ClusterInfo,
     StreamingEngine,
+    _StreamingResources,
     all_gather_host_data,
     check_reserved_keys,
     evaluate_on_rank,
@@ -89,7 +90,6 @@ if TYPE_CHECKING:
     from cudf_streaming.channel_metadata import ChannelMetadata
     from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.config import Options
-    from rapidsmpf.rmm_resource_adaptor import RmmResourceAdaptor
 
     from cudf_polars.dsl.ir import IR
     from cudf_polars.engine.core import T
@@ -454,6 +454,110 @@ def synchronize_quent_query_id(
     return uuid.UUID(bytes=all_data[0])
 
 
+class SPMDResources(_StreamingResources):
+    """
+    Reusable communicator, base allocator and Python executor for one SPMD rank.
+
+    Use :meth:`create` and a context manager to reuse these resources across
+    sequential :class:`SPMDEngine` instances. Creation and shutdown are collective
+    and must run on the same thread. A supplied communicator remains caller-owned.
+    """
+
+    def __init__(
+        self,
+        *,
+        comm: Communicator | None,
+        rapidsmpf_options: Options,
+        executor_options: dict[str, Any],
+        engine_options: dict[str, Any],
+    ) -> None:
+        engine_options = dict(engine_options)
+        hardware_binding = engine_options.setdefault(
+            "hardware_binding", HardwareBindingPolicy()
+        )
+        mr_config = (
+            engine_options.get("memory_resource_config")
+            or MemoryResourceConfig.default()
+        )
+        engine_options["memory_resource_config"] = mr_config
+        super().__init__(rapidsmpf_options, executor_options, engine_options)
+        self._comm: Communicator | None = None
+        self._base_mr: rmm.mr.DeviceMemoryResource | None = None
+        self._py_executor: ThreadPoolExecutor | None = None
+        assert self._resource_stack is not None
+        self._resource_stack.callback(self._clear)
+        try:
+            bind_to_gpu(hardware_binding)
+            self._base_mr = mr_config.create_memory_resource()
+            if comm is None:
+                statistics = Statistics.from_options(rapidsmpf_options)
+                progress_thread = ProgressThread(statistics)
+                if bootstrap.is_running_with_rrun():
+                    comm = bootstrap.create_ucxx_comm(
+                        progress_thread=progress_thread,
+                        type=bootstrap.BackendType.AUTO,
+                        options=rapidsmpf_options,
+                    )
+                else:
+                    comm = single_communicator(
+                        progress_thread=progress_thread, options=rapidsmpf_options
+                    )
+            self._comm = comm
+            self._py_executor = ThreadPoolExecutor(
+                max_workers=executor_options.get("num_py_executors", 8),
+                thread_name_prefix="spmd-executor",
+            )
+            self._resource_stack.callback(
+                self._py_executor.shutdown, wait=True, cancel_futures=True
+            )
+        except BaseException:
+            self.shutdown()
+            raise
+
+    @classmethod
+    def create(
+        cls,
+        options: StreamingOptions | None = None,
+        *,
+        comm: Communicator | None = None,
+    ) -> SPMDResources:
+        """
+        Create reusable resources collectively on all ranks.
+
+        Parameters
+        ----------
+        options
+            Resource settings and the baseline configuration for new engines.
+        comm
+            Existing communicator to borrow. If omitted, bootstrap under rrun
+            or create a single-rank communicator.
+
+        Returns
+        -------
+        Resources owned by the caller. Close them on the creating thread.
+        """
+        from cudf_polars.engine.default_singleton_engine import (
+            check_no_live_default_singleton,
+        )
+
+        check_no_live_default_singleton(cls)
+        _check_engine_gpu_is_first()
+        options = options if options is not None else StreamingOptions()
+        return cls(
+            comm=comm,
+            rapidsmpf_options=resolve_rapidsmpf_options(options.to_rapidsmpf_options()),
+            executor_options=resolve_kvikio_executor_options(
+                options.to_executor_options()
+            ),
+            engine_options=options.to_engine_options(),
+        )
+
+    def _clear(self) -> None:
+        self._py_executor = None
+        self._comm = None
+        self._base_mr = None
+
+
 class SPMDEngine(StreamingEngine):
     """
     Multi-GPU Polars engine for SPMD executions.
@@ -484,9 +588,9 @@ class SPMDEngine(StreamingEngine):
     - Creates a RapidsMPF :class:`~rapidsmpf.streaming.core.context.Context`
       that owns GPU memory and a CUDA-stream pool.
 
-    All resources (communicator, stream pool, thread-pool) are released when
-    :meth:`~SPMDEngine.shutdown` is called or the engine is used as a context
-    manager.
+    By default the engine owns its communicator, allocator and thread pool.
+    :meth:`from_resources` borrows them from :class:`SPMDResources` so that
+    shutting down the engine leaves them available for a new engine.
 
     **Memory resource**
 
@@ -565,6 +669,9 @@ class SPMDEngine(StreamingEngine):
         Executor-specific options (e.g. ``max_rows_per_partition``).
     engine_options
         Engine-specific keyword arguments (e.g. ``raise_on_fail``, ``parquet_options``).
+    resources
+        Reusable resources to borrow instead of creating private resources.
+        Cannot be combined with ``comm``. Prefer :meth:`from_resources`.
 
     Raises
     ------
@@ -610,84 +717,83 @@ class SPMDEngine(StreamingEngine):
         rapidsmpf_options: Options | None = None,
         executor_options: dict[str, Any] | None = None,
         engine_options: dict[str, Any] | None = None,
+        resources: SPMDResources | None = None,
     ) -> None:
-        _check_engine_gpu_is_first()
-        executor_options = resolve_kvikio_executor_options(executor_options or {})
-        engine_options = engine_options or {}
+        from cudf_polars.engine.default_singleton_engine import (
+            check_no_live_default_singleton,
+        )
 
-        quent_context = resolve_quent_context(executor_options)
-        executor_options["quent_context"] = quent_context
+        check_no_live_default_singleton(self)
+        _check_engine_gpu_is_first()
+        if resources is not None:
+            if comm is not None:
+                raise TypeError("comm and resources cannot be supplied together")
+            rapidsmpf_options, executor_options, engine_options = (
+                resources._resolve_options(
+                    rapidsmpf_options, executor_options, engine_options
+                )
+            )
+        executor_options = resolve_kvikio_executor_options(dict(executor_options or {}))
+        engine_options = dict(engine_options or {})
+        check_reserved_keys(executor_options, engine_options)
+        self.rapidsmpf_options = resolve_rapidsmpf_options(rapidsmpf_options)
+        owns_resources = resources is None
+        if resources is None:
+            resources = SPMDResources(
+                comm=comm,
+                rapidsmpf_options=self.rapidsmpf_options,
+                executor_options=executor_options,
+                engine_options=engine_options,
+            )
+        self._resources = resources
+        resources._acquire(self)
+        comm = resources._comm
+        assert comm is not None
+        assert resources._base_mr is not None
+        self._comm: Communicator | None = comm
+        self._base_mr: rmm.mr.DeviceMemoryResource | None = resources._base_mr
+        self._py_executor = resources._py_executor
+        self._ctx: Context | None = None
         self._quent_runtime = None
         self._quent_worker_runtime: QuentWorkerRuntime | None = None
-
-        check_reserved_keys(executor_options, engine_options)
-        # Resolve before binding: it can raise, and the binding cannot be redone.
-        self.rapidsmpf_options = resolve_rapidsmpf_options(rapidsmpf_options)
-        hw_binding = cast(
-            "HardwareBindingPolicy",
-            engine_options.get("hardware_binding", HardwareBindingPolicy()),
-        )
-        bind_to_gpu(hw_binding)
-
-        configure_kvikio(
-            executor_options["kvikio_nthreads"],
-            remote_io_backend=executor_options["kvikio_remote_io_backend"],
-            task_size=executor_options["kvikio_task_size"],
-            bounce_buffer_bytes=executor_options["kvikio_bounce_buffer_bytes"],
-            reactor_count=executor_options["kvikio_reactor_count"],
-            request_ceiling=executor_options["kvikio_request_ceiling"],
-        )
-
-        mr_config: MemoryResourceConfig = engine_options.get(
-            "memory_resource_config", MemoryResourceConfig.default()
-        )
-        base_mr = mr_config.create_memory_resource()
-        if comm is None:
-            statistics = Statistics.from_options(self.rapidsmpf_options)
-            if bootstrap.is_running_with_rrun():
-                comm = bootstrap.create_ucxx_comm(
-                    progress_thread=ProgressThread(statistics),
-                    type=bootstrap.BackendType.AUTO,
-                    options=self.rapidsmpf_options,
-                )
-            else:
-                comm = single_communicator(
-                    progress_thread=ProgressThread(statistics),
-                    options=self.rapidsmpf_options,
-                )
-        else:
+        self._store_uid = uuid.uuid4().hex
+        self._kvikio_monitor = None
+        exit_stack = contextlib.ExitStack()
+        if owns_resources:
+            exit_stack.callback(resources.shutdown)
+        exit_stack.callback(resources._release)
+        exit_stack.callback(self._stop_kvikio_monitor)
+        try:
             statistics = reset_statistics_from_options(
                 comm.progress_thread.statistics, self.rapidsmpf_options
             )
-        # else: caller-provided comm; the caller retains ownership
-
-        self._base_mr: rmm.mr.DeviceMemoryResource = base_mr
-        self._mr: RmmResourceAdaptor  # set after `Context` is built (below).
-        self._comm: Communicator | None = comm
-        self._ctx: Context | None = None
-        self._py_executor: ThreadPoolExecutor | None = None
-        self._store_uid = uuid.uuid4().hex
-        exit_stack = contextlib.ExitStack()
-        self._kvikio_monitor = make_kvikio_monitor(
-            enabled=executor_options["kvikio_statistics"]
-        )
-        exit_stack.callback(self._stop_kvikio_monitor)
-
-        # TODO: there's no reason our API needs a plain dict[str, Any] rather than
-        # a typed config object here.
-        try:
+            statistics.clear()
+            quent_context = resolve_quent_context(executor_options)
+            executor_options["quent_context"] = quent_context
+            configure_kvikio(
+                executor_options["kvikio_nthreads"],
+                remote_io_backend=executor_options["kvikio_remote_io_backend"],
+                task_size=executor_options["kvikio_task_size"],
+                bounce_buffer_bytes=executor_options["kvikio_bounce_buffer_bytes"],
+                reactor_count=executor_options["kvikio_reactor_count"],
+                request_ceiling=executor_options["kvikio_request_ceiling"],
+            )
+            self._kvikio_monitor = make_kvikio_monitor(
+                enabled=executor_options["kvikio_statistics"]
+            )
             # Register `_cleanup_ctx`, which shuts down whatever `self._ctx` points
             # to at engine shutdown time, i.e. the `Context` from the latest reset.
             self._ctx = Context.from_options(
-                comm.logger, base_mr, self.rapidsmpf_options, statistics
+                comm.logger, self._base_mr, self.rapidsmpf_options, statistics
             )
             # `Context` wraps `base_mr` in its `BufferResource`'s internal
             # tracking `RmmResourceAdaptor`. Capture it as `self._mr` and
             # install it as the current device resource so libcudf temporary
             # allocations share the same resource and are tracked.
             self._mr = self._ctx.br().device_mr_adaptor()
-            exit_stack.enter_context(set_memory_resource(self._mr))
             exit_stack.callback(self._cleanup_ctx)
+            exit_stack.enter_context(set_memory_resource(self._mr))
+            exit_stack.callback(self._shutdown_spmd)
 
             self._quent_worker_id = uuid.uuid4()
             _, quent_context = synchronize_quent_reset_contexts(
@@ -704,19 +810,6 @@ class SPMDEngine(StreamingEngine):
                 else uuid.uuid4()
             )
 
-            # Register after `_cleanup_ctx` so on teardown (LIFO) the
-            # executor shuts down first. `wait=True` is safe because
-            # rapidsmpf's `run_actor_network` awaits its only submitted
-            # future so by the time we reach shutdown the executor has no
-            # in-flight work and wait returns immediately.
-            self._py_executor = ThreadPoolExecutor(
-                max_workers=cast("int", executor_options.get("num_py_executors", 8)),
-                thread_name_prefix="spmd-executor",
-            )
-            exit_stack.callback(
-                self._py_executor.shutdown, wait=True, cancel_futures=True
-            )
-
             super().__init__(
                 nranks=comm.nranks,
                 executor_options={
@@ -729,7 +822,7 @@ class SPMDEngine(StreamingEngine):
                         quent_controller_runtime=self._quent_runtime,
                         quent_worker_runtime=self._quent_worker_runtime,
                         context=self._ctx,
-                        py_executor=self._py_executor,
+                        py_executor=self.py_executor,
                     ),
                 },
                 engine_options={
@@ -737,9 +830,10 @@ class SPMDEngine(StreamingEngine):
                     "memory_resource": self._ctx.br().device_mr,
                 },
                 exit_stack=exit_stack,
+                cluster_infos=resources._cluster_infos,
             )
-            exit_stack.callback(self._shutdown_spmd)
-        except Exception:
+            resources._cluster_infos = self._cluster_infos
+        except BaseException:
             exit_stack.close()
             raise
 
@@ -845,16 +939,48 @@ class SPMDEngine(StreamingEngine):
 
     def _shutdown_spmd(self) -> None:
         """Run collective cleanup before local resources unwind."""
+        if self.comm.nranks > 1:
+            # Every rank must finish its session before any Context is released.
+            with reserve_op_id() as op_id:
+                all_gather_host_data(self.comm, self.context.br(), op_id, b"")
         steps: list[Callable[[], object]] = []
-        if self._py_executor is not None:
-            py_executor = self._py_executor
-            steps.append(lambda: py_executor.shutdown(wait=True, cancel_futures=True))
         steps.append(self._drop_persisted)
         if self._quent_worker_runtime is not None or self._quent_runtime is not None:
             steps.append(  # pragma: no cover - same cleanup as reset
                 functools.partial(self._set_quent, None)
             )
         run_cleanup_steps("SPMD engine shutdown failed", *steps)
+
+    @classmethod
+    def from_resources(
+        cls,
+        resources: SPMDResources,
+        options: StreamingOptions | None = None,
+    ) -> SPMDEngine:
+        """
+        Create a new engine borrowing reusable SPMD resources.
+
+        Parameters
+        ----------
+        resources
+            Idle resources created on this thread. Close the previous engine
+            before reusing them; engine shutdown leaves these resources alive.
+        options
+            Overrides of the resource baseline. Resource-fixed settings such as
+            ``num_py_executors`` and ``memory_resource_config`` must match.
+
+        Returns
+        -------
+        A new engine. Creation and shutdown must be collective on all ranks.
+        """
+        return cls(
+            resources=resources,
+            rapidsmpf_options=None
+            if options is None
+            else options.to_rapidsmpf_options(),
+            executor_options=None if options is None else options.to_executor_options(),
+            engine_options=None if options is None else options.to_engine_options(),
+        )
 
     @classmethod
     def from_options(cls, options: StreamingOptions) -> SPMDEngine:
@@ -1108,6 +1234,7 @@ class SPMDEngine(StreamingEngine):
             self._kvikio_monitor, enabled=executor_options["kvikio_statistics"]
         )
 
+        assert self._base_mr is not None
         self._ctx = Context.from_options(
             self._comm.logger, self._base_mr, rapidsmpf_options, statistics
         )
@@ -1306,14 +1433,15 @@ class SPMDEngine(StreamingEngine):
         if self._ctx is None:
             return  # already shut down
 
-        # The exit stack runs collective/persisted cleanup first, then the
-        # executor, Context, memory resource, and monitor callbacks.
+        self._resources._check_thread()
         try:
             super().shutdown()
         finally:
             self._comm = None
             self._ctx = None
             self._py_executor = None
+            self._base_mr = None
+            del self._mr
 
     def _run(self, func: Callable[..., T], *args: Any, **kwargs: Any) -> list[T]:
         data = json.dumps(func(*args, **kwargs)).encode()

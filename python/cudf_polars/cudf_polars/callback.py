@@ -26,6 +26,7 @@ from cudf_polars.dsl.ir import (
 )
 from cudf_polars.dsl.tracing import CUDF_POLARS_NVTX_DOMAIN
 from cudf_polars.dsl.translate import Translator
+from cudf_polars.engine.core import StreamingEngine
 from cudf_polars.testing.fallback import (
     gpu_attempted,
     gpu_executed,
@@ -302,6 +303,8 @@ def execute_with_cudf(nt: NodeTraverser, *, config: GPUEngine) -> None:
     -----
     The NodeTraverser is mutated if the libcudf executor can handle the plan.
     """
+    if isinstance(config, StreamingEngine) and config._exit_stack is None:
+        raise RuntimeError("Cannot execute a query with a shut-down engine")
     # Translation can decline a plan before the execution callback is installed.
     record_signal("gpu_attempted", gpu_attempted)
     memory_resource = config.memory_resource
